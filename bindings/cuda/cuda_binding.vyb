@@ -42,6 +42,23 @@ cuMemcpyHtoD_v2(dstDevice<Int>, srcHost<loc<CVoid>>, ByteCount<Int>)<CInt>
 share(all)
 cuMemcpyDtoH_v2(dstHost<loc<CVoid>>, srcDevice<Int>, ByteCount<Int>)<CInt>
 
+# ---- pinned host memory + async copies (added for the VybForge GLM-5.3 decode port) ----
+# A synchronous cuMemcpyHtoD out of a freshly allocated pageable String costs ~3.7 ms per 4.2 MB call
+# (measured: 24 calls/layer x ~3.7 ms = ~90 ms/layer, TOKEN-BUDGET STEP 71) because the driver stages
+# pageable transfers through a bounce buffer. Pinned staging + an async copy on the default stream
+# removes that staging copy. CU_MEMHOSTALLOC_DEVICEMAP = 0x02, CU_MEMHOSTALLOC_PORTABLE = 0x01.
+share(all)
+cuMemHostAlloc(pp<loc<Int>>, bytesize<Int>, Flags<CUInt>)<CInt>
+
+share(all)
+cuMemFreeHost(p<Int>)<CInt>
+
+share(all)
+cuMemcpyHtoDAsync_v2(dstDevice<Int>, srcHost<loc<CVoid>>, ByteCount<Int>, hStream<loc<CVoid>>)<CInt>
+
+share(all)
+cuMemcpyDtoHAsync_v2(dstHost<loc<CVoid>>, srcDevice<Int>, ByteCount<Int>, hStream<loc<CVoid>>)<CInt>
+
 share(all)
 cuMemFree_v2(dptr<Int>)<CInt>
 
