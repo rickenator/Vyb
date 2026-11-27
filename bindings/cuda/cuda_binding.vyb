@@ -59,8 +59,37 @@ cuMemcpyHtoDAsync_v2(dstDevice<Int>, srcHost<loc<CVoid>>, ByteCount<Int>, hStrea
 share(all)
 cuMemcpyDtoHAsync_v2(dstHost<loc<CVoid>>, srcDevice<Int>, ByteCount<Int>, hStream<loc<CVoid>>)<CInt>
 
+# Pin an EXISTING host allocation in place (no copy). CU_MEMHOSTREGISTER_PORTABLE = 0x01,
+# CU_MEMHOSTREGISTER_DEVICEMAP = 0x02. Needed because read_at hands back a freshly malloc'd
+# pageable String: registering it lets the async copy DMA straight out of it.
+share(all)
+cuMemHostRegister_v2(p<loc<CVoid>>, bytesize<Int>, Flags<CUInt>)<CInt>
+
+share(all)
+cuMemHostUnregister(p<loc<CVoid>>)<CInt>
+
 share(all)
 cuMemFree_v2(dptr<Int>)<CInt>
 
 share(all)
 cuCtxSynchronize()<CInt>
+
+# ---- CUDA events: the only way to time ASYNC kernels -------------------------------------------
+# Wrapping a launch in a host clock measures the launch (2 us), not the kernel; and cuCtxSynchronize
+# around every kernel serialises the step. An event pair brackets GPU work without forcing a
+# round-trip per kernel: record, launch, record, then read the elapsed time once per step.
+# CU_EVENT_DEFAULT = 0.
+share(all)
+cuEventCreate(phEvent<loc<Int>>, Flags<CUInt>)<CInt>
+
+share(all)
+cuEventRecord(hEvent<Int>, hStream<loc<CVoid>>)<CInt>
+
+share(all)
+cuEventSynchronize(hEvent<Int>)<CInt>
+
+share(all)
+cuEventElapsedTime(pMilliseconds<loc<CFloat>>, hStart<Int>, hEnd<Int>)<CInt>
+
+share(all)
+cuEventDestroy_v2(hEvent<Int>)<CInt>
