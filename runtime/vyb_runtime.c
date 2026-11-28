@@ -1748,17 +1748,14 @@ VYB_WEAK int64_t __vyb_file_read_at(int64_t fd, int64_t off, int64_t maxlen, vyb
 VYB_WEAK int64_t __vyb_io_read_bytes_all(int64_t fd, vyb_vec_bytes* out) {
     if (!out) return 0;
     size_t cap = 4096, len = 0;
-    char* buf = (char*)__vyb_pool_alloc(cap);
+    // libc malloc so the compiler's free() of the returned Vec<UInt8> payload matches (see read_bytes_at above).
+    char* buf = (char*)malloc(cap);
     if (!buf) { vyb_file_err = errno; return 0; }
     for (;;) {
         if (len == cap) {
             cap *= 2;
-            // Pool blocks cannot realloc (the header lives below the payload):
-            // grow by alloc-copy-pool-free instead.
-            char* nb = (char*)__vyb_pool_alloc(cap);
-            if (!nb) { vyb_file_err = errno; __vyb_pool_free(buf); return 0; }
-            memcpy(nb, buf, (size_t)len);
-            __vyb_pool_free(buf);
+            char* nb = (char*)realloc(buf, cap);
+            if (!nb) { vyb_file_err = errno; free(buf); return 0; }
             buf = nb;
         }
         ssize_t n = vyb_raw_read((int)fd, buf + len, cap - len);
@@ -1768,7 +1765,7 @@ VYB_WEAK int64_t __vyb_io_read_bytes_all(int64_t fd, vyb_vec_bytes* out) {
             break;
         } else {
             vyb_file_err = errno;
-            __vyb_pool_free(buf);
+            free(buf);
             return 0;
         }
     }
@@ -1788,10 +1785,14 @@ VYB_WEAK int64_t __vyb_io_read_bytes_all(int64_t fd, vyb_vec_bytes* out) {
 VYB_WEAK int64_t __vyb_io_read_bytes_at(int64_t fd, int64_t off, int64_t maxlen, vyb_vec_bytes* out) {
     if (!out) return 0;
     if (off < 0 || maxlen < 0) { vyb_file_err = EINVAL; return 0; }
-    char* buf = (char*)__vyb_pool_alloc((size_t)maxlen + 1);
+    // libc malloc, NOT the pool: a `Vec<UInt8>` returned through the optional's payload is reclaimed by the
+    // compiler with plain free() (reclaimOptionalScalarVecPayload), and pool payload pointers are offset from
+    // their base, so a pool block can never be released that way -- it leaked one whole buffer per read (measured
+    // 12.6 MB, 300 reads, VybForge STEP 127-128). Same rule as __vyb_stdin_read below.
+    char* buf = (char*)malloc((size_t)maxlen + 1);
     if (!buf) { vyb_file_err = errno; return 0; }
     ssize_t n = pread((int)fd, buf, (size_t)maxlen, (off_t)off);
-    if (n < 0) { vyb_file_err = errno; __vyb_pool_free(buf); return 0; }
+    if (n < 0) { vyb_file_err = errno; free(buf); return 0; }
     out->ptr = buf;
     out->size = (int64_t)n;
     out->cap = (int64_t)n;

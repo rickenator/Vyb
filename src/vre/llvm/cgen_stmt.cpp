@@ -1607,6 +1607,12 @@ void LLVMCodegen::codegenMatch(vyb::ast::MatchStatement* node, llvm::AllocaInst*
     // Store match value in a temporary variable if not already a simple value
     // This prevents re-evaluation if the expression has side effects
     llvm::AllocaInst* matchTemp = nullptr;
+    // STEP 128: did the #227 path register the scrutinee temp for scope-exit cleanup? If the scrutinee is one of the
+    // io byte-read intrinsics and typeOfNode() could not name its `Vec<UInt8>?` type, nothing is registered and the
+    // owned payload is never freed -- measured: 300 x 12.6 MB reads grew RSS by a whole buffer per call (and a
+    // second buffer per copy out of the arm). The reclaim below closes that hole for the intrinsic scrutinee only,
+    // which is the one case where the match temp is the sole owner.
+    bool matchTmpRegistered = false;
     if (!matchValue->getType()->isIntegerTy() &&
         !matchValue->getType()->isFloatingPointTy() &&
         !matchValue->getType()->isPointerTy()) {
@@ -1628,6 +1634,7 @@ void LLVMCodegen::codegenMatch(vyb::ast::MatchStatement* node, llvm::AllocaInst*
             valueTypeMap[matchTemp] = typeOfNode(node->expr);
             registerVariable("__match_tmp", matchTemp, matchValue,
                              ast::OwnershipKind::MY, matchTemp->getAllocatedType(), true);
+            matchTmpRegistered = true;
         }
     }
 
@@ -2149,6 +2156,39 @@ void LLVMCodegen::codegenMatch(vyb::ast::MatchStatement* node, llvm::AllocaInst*
             endMatchBB->insertInto(function);
         }
         builder->SetInsertPoint(endMatchBB);
+        // STEP 128: free the owned payload of a `Vec<scalar>?` returned BY AN INTRINSIC and matched here. The #227
+        // registration above only fires when typeOfNode() knows the scrutinee's type; for the in-codegen byte-read
+        // intrinsics it does not, so the buffer leaked once per call (probe: probe_u8_shapes.vyb shape A). Restricted
+        // to the intrinsic scrutinee because that temp is the sole owner -- a variable scrutinee's real owner frees
+        // it, and reclaiming here would double-free.
+        // The registered cleanup only reclaims when the scrutinee's AST type is an `OptionalType` whose payload is
+        // a Vec of scalars. For the in-codegen byte-read intrinsics typeOfNode() yields a type that is NOT an
+        // OptionalType (so the cleanup logs `isVecWithMallocData: 0` and frees nothing -- measured), which is why
+        // the reclaim is decided on the LLVM layout instead. Skip it only when the cleanup really will do the job,
+        // or the payload would be freed twice.
+        bool handledByCleanup = false;
+        if (matchTmpRegistered) {
+            auto tmpIt = valueTypeMap.find(matchTemp);
+            if (tmpIt != valueTypeMap.end() && tmpIt->second) {
+                // isOptionalScalarVecType is the codegen's own test for "T? whose payload is a Vec of primitive
+                // scalars, so the registered cleanup reclaims it" -- and it is the exact condition the cleanup
+                // branch uses, so deciding on it cannot disagree with the cleanup.
+                handledByCleanup = isOptionalScalarVecType(tmpIt->second.get());
+            }
+        }
+        VYB_CDBG << "DEBUG: match intrinsic scrutinee=" << scrutineeIsIoIntrinsic
+                 << " registered=" << matchTmpRegistered << " handledByCleanup=" << handledByCleanup << std::endl;
+        if (matchTemp && scrutineeIsIoIntrinsic && !handledByCleanup) {
+            VYB_CDBG << "DEBUG: reclaiming match temp optional payload" << std::endl;
+            if (auto* tmpSt = llvm::dyn_cast<llvm::StructType>(matchTemp->getAllocatedType())) {
+                if (tmpSt->getNumElements() >= 2 && tmpSt->getElementType(0)->isStructTy() &&
+                    tmpSt->getElementType(1)->isIntegerTy(1)) {
+                    llvm::Value* tmpOpt = builder->CreateLoad(matchTemp->getAllocatedType(), matchTemp,
+                                                              "match.tmp.opt");
+                    reclaimOptionalScalarVecPayload(tmpOpt, "match.tmp");
+                }
+            }
+        }
     } else {
         // endMatchBB was never actually branched to (all cases returned/broke)
         // Clean it up and don't set insert point to it
