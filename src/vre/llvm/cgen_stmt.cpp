@@ -2150,12 +2150,16 @@ void LLVMCodegen::codegenMatch(vyb::ast::MatchStatement* node, llvm::AllocaInst*
             }
         }
         armRetainedStringBindings.clear();
-        // STEP 130 REVERT: freeing the arm-scoped Vec<scalar> payload here SEGFAULTED the engine (both ranks) while
-        // the isolated probes were clean -- the binding's alloca is ALSO in valueTypeMap, so the ordinary scope
-        // cleanup reclaims the same buffer and this becomes a double free. The leak is real (probe_u8_shapes shape A
-        // grew ~17 MB per 12.6 MB read before this attempt and plateaued with it), but the fix has to make the
-        // ownership single-owner, not free from both ends. Left disabled, with the list kept so the next attempt
-        // starts from the recorded shape.
+        // STEP 131: free the arm-scoped Vec<scalar> payload copies. The engine crash that made this look like a
+        // double free was actually the STRING case in the match-temp reclaim (a `String?` payload is {ptr,len} and
+        // matched the Vec layout test); with that excluded (three-field check) this reclaim is single-owner here
+        // because the arm-scoped binding is never registered for scope cleanup.
+        if (!builder->GetInsertBlock()->getTerminator()) {
+            for (llvm::AllocaInst* vb : armOwnedVecBindings) {
+                llvm::Value* vv = builder->CreateLoad(vb->getAllocatedType(), vb, "armvec.payload");
+                reclaimVecStorage(vv, vb->getAllocatedType(), nullptr, "armvec");
+            }
+        }
         armOwnedVecBindings.clear();
         // Scoped destructured field bindings per case arm.
         namedValues = std::move(savedCaseNamedValues);
