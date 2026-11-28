@@ -15,7 +15,13 @@
 #include <iostream> // For debug output
 #include <functional> // Added for std::function
 #include <set> // For parser verbose specifiers
+// The CURRENT TEST NAME is only needed by the parser's verbose-debug hooks, which exist for the test suite. Pulling
+// a test framework's internal header into a PRODUCTION header makes every host that builds the compiler need that
+// exact Catch2 major version (Catch2 v2 has catch.hpp, v3 has catch2/interfaces/...; a Spark with v2 failed to build
+// the compiler for a feature that is inert outside tests). Guarded, and the fallback keeps the hook answering "no".
+#if defined(VYB_HAVE_CATCH2_V3)
 #include <catch2/interfaces/catch_interfaces_capture.hpp> // For accessing current test name
+#endif
 
 namespace vyb { // Changed Vyb to vyb
 
@@ -42,7 +48,10 @@ namespace vyb { // Changed Vyb to vyb
         if (g_suppress_all_parser_debug_output) return false;
         if (g_make_all_parser_verbose) return true;
         if (g_verbose_parser_test_specifiers.empty()) return false;
-        std::string current_test_name = Catch::getResultCapture().getCurrentTestName();
+        std::string current_test_name = "";
+#if defined(VYB_HAVE_CATCH2_V3)
+        current_test_name = Catch::getResultCapture().getCurrentTestName();
+#endif
         if (!current_test_name.empty()) {
             if (g_verbose_parser_test_specifiers.count(current_test_name)) return true;
             for (const auto& spec : g_verbose_parser_test_specifiers) {

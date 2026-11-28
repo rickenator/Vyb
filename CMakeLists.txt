@@ -275,6 +275,9 @@ target_compile_definitions(vyb PRIVATE
     VYB_BUILD_TYPE_STR="${CMAKE_BUILD_TYPE}"
     VYB_SANITIZE_STR="${VYB_SANITIZE_STR}"
 )
+if (Catch2_VERSION_MAJOR GREATER_EQUAL 3)
+    target_compile_definitions(vyb PRIVATE VYB_HAVE_CATCH2_V3)
+endif()
 
 # Link libraries
 target_link_libraries(vyb PRIVATE
