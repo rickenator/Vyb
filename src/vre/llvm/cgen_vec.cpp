@@ -1823,54 +1823,15 @@ void LLVMCodegen::handleVecSlice(vyb::ast::CallExpression* node, llvm::Value* ve
 // that reached for a bulk transfer got a correctly-sized Vec full of whatever the allocator handed back --
 // the worst kind of wrong answer. There is exactly one honest implementation now, `slice(start, count)`.
 void LLVMCodegen::handleVecGetVec(vyb::ast::CallExpression* node, llvm::Value* vecPtr, llvm::Type* vecStructType) {
-    logError(node->loc,
-             "Vec::get_vec is not implemented (it never copied data); use v.slice(start, count)");
+    // The old body was a SILENT STUB: it stored the source's size into the destination's size field and copied no
+    // data, so a caller that reached for a bulk transfer got a correctly-sized Vec full of whatever the allocator
+    // handed back. Bulk ranges have one honest implementation now -- `slice(start, count)` -- and this name fails
+    // loudly rather than lying. Kept as a named method (rather than dropped from the dispatch) so the error is a
+    // compile error with the fix in its message, not "Unknown Vec method".
+    logError(node->loc, "Vec::get_vec is not implemented (it never copied data); use v.slice(start, count)");
     m_currentLLVMValue = nullptr;
-    (void)vecPtr; (void)vecStructType;
-    return;
-    if (node->arguments.size() != 1) {
-        logError(node->loc, "Vec::get_vec expects exactly 1 argument (target Vec)");
-        m_currentLLVMValue = nullptr;
-        return;
-    }
-
-    // Evaluate the target Vec argument
-    node->arguments[0]->accept(*this);
-    llvm::Value* targetVecPtr = m_currentLLVMValue;
-    if (!targetVecPtr) {
-        logError(node->loc, "Failed to evaluate target Vec argument for Vec::get_vec");
-        return;
-    }
-
-    // Get source Vec size
-    llvm::Value* srcSizeFieldPtr = builder->CreateStructGEP(vecStructType, vecPtr, 1, "src_vec.size_ptr");
-    llvm::Value* srcSize = builder->CreateLoad(llvm::Type::getInt64Ty(*context), srcSizeFieldPtr, "src_vec.size");
-
-    // Get source Vec data pointer
-    llvm::Value* srcDataFieldPtr = builder->CreateStructGEP(vecStructType, vecPtr, 0, "src_vec.data_ptr");
-    llvm::Value* srcDataPtr = builder->CreateLoad(llvm::PointerType::get(*context, 0), srcDataFieldPtr, "src_vec.data");
-
-    // Get target Vec pointers
-    llvm::Value* targetSizeFieldPtr = builder->CreateStructGEP(vecStructType, targetVecPtr, 1, "target_vec.size_ptr");
-    llvm::Value* targetCapacityFieldPtr = builder->CreateStructGEP(vecStructType, targetVecPtr, 2, "target_vec.capacity_ptr");
-    llvm::Value* targetDataFieldPtr = builder->CreateStructGEP(vecStructType, targetVecPtr, 0, "target_vec.data_ptr");
-
-    VYB_CDBG << "DEBUG: Vec::get_vec() called - extracting contents from 'their Vec' to target Vec" << std::endl;
-
-    // In a full implementation, this would:
-    // 1. Allocate new storage in target Vec if needed
-    // 2. Copy all elements from source Vec to target Vec
-    // 3. Update target Vec's size and potentially capacity
-    // 4. Clear the source Vec (since it's a 'their' Vec being consumed)
-    // 5. Return number of elements transferred
-
-    // For now, simulate the transfer:
-    // Set target size to source size
-    builder->CreateStore(srcSize, targetSizeFieldPtr);
-
-    // In a real implementation, we'd copy the data and potentially free source
-    // For demonstration, just return the number of elements that would be transferred
-    m_currentLLVMValue = srcSize;
+    (void)vecPtr;
+    (void)vecStructType;
 }
 
 void LLVMCodegen::handleVecResize(vyb::ast::CallExpression* node, llvm::Value* vecPtr, llvm::Type* vecStructType) {
