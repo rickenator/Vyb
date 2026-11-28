@@ -807,6 +807,19 @@ VYB_WEAK void vyb_str_stats(void) {
     // leaking size class names itself (the ~296KB dump/digest strings).
     int dump = getenv("VYB_STR_DUMP") != NULL;
     size_t b[6] = {0,0,0,0,0,0}; size_t bb[6] = {0,0,0,0,0,0};
+    // PREFIX HISTOGRAM (VybForge STEP 123): size classes cannot tell a 50-byte tensor name from any other 50-byte
+    // string, so a live-set that grows by thousands of small strings stays anonymous. Bucketing the live set by the
+    // first 16 characters names the family in one run (e.g. "model.language_m", "/srv/models/glm5"). Fixed table,
+    // overflow collapsed, so the instrument itself cannot allocate.
+    enum { VYB_PFX_SLOTS = 96 };
+    static char pfx_key[VYB_PFX_SLOTS][24];
+    static size_t pfx_n[VYB_PFX_SLOTS], pfx_b[VYB_PFX_SLOTS];
+    size_t pfx_overflow = 0;
+    if (dump) {
+        memset(pfx_key, 0, sizeof(pfx_key));
+        memset(pfx_n, 0, sizeof(pfx_n));
+        memset(pfx_b, 0, sizeof(pfx_b));
+    }
     for (size_t i = 0; i < cap; ++i) {
         void* p = atomic_load_explicit(&reg[i].p, memory_order_relaxed);
         if (p == NULL || p == VYB_STR_TOMB) continue;
@@ -816,6 +829,25 @@ VYB_WEAK void vyb_str_stats(void) {
         live_bytes += ub;
         if (ub >= 64 * 1024) live_big++;
         if (dump) {
+            {
+                char pk[17];
+                size_t j = 0;
+                const char* cp = (const char*)p;
+                while (j < 16) {
+                    unsigned char ch = (unsigned char)cp[j];
+                    if (ch == 0) break;
+                    pk[j] = (ch >= 32 && ch < 127) ? (char)ch : '?';
+                    j++;
+                }
+                pk[j] = 0;
+                size_t slot = VYB_PFX_SLOTS;
+                for (size_t q = 0; q < VYB_PFX_SLOTS; ++q) {
+                    if (pfx_key[q][0] == 0) { slot = q; strncpy(pfx_key[q], pk, 23); break; }
+                    if (strncmp(pfx_key[q], pk, 23) == 0) { slot = q; break; }
+                }
+                if (slot < VYB_PFX_SLOTS) { pfx_n[slot]++; pfx_b[slot] += ub; }
+                else { pfx_overflow++; }
+            }
             int k = ub < 1024 ? 0 : ub < 10240 ? 1 : ub < 102400 ? 2 : ub < 1024*1024 ? 3 : ub < 16*1024*1024 ? 4 : 5;
             b[k]++; bb[k] += ub;
         }
@@ -824,6 +856,19 @@ VYB_WEAK void vyb_str_stats(void) {
         const char* nm[6] = {"<1K", "<10K", "<100K", "<1M", "<16M", ">=16M"};
         for (int k = 0; k < 6; ++k)
             if (b[k]) fprintf(stdout, "  live[%s] n=%zu bytes=%zu\n", nm[k], b[k], bb[k]);
+        // top prefixes by count (insertion sort over 96 slots -- this runs in a diagnostic path only)
+        size_t idx[VYB_PFX_SLOTS];
+        size_t nz = 0;
+        for (size_t q = 0; q < VYB_PFX_SLOTS; ++q) if (pfx_n[q]) idx[nz++] = q;
+        for (size_t a2 = 1; a2 < nz; ++a2) {
+            size_t key = idx[a2];
+            size_t w2 = a2;
+            while (w2 > 0 && pfx_n[idx[w2-1]] < pfx_n[key]) { idx[w2] = idx[w2-1]; w2--; }
+            idx[w2] = key;
+        }
+        for (size_t r2 = 0; r2 < nz && r2 < 12; ++r2)
+            fprintf(stdout, "  livepfx[%s] n=%zu bytes=%zu\n", pfx_key[idx[r2]], pfx_n[idx[r2]], pfx_b[idx[r2]]);
+        if (pfx_overflow) fprintf(stdout, "  livepfx[overflow] n=%zu (beyond %d distinct prefixes)\n", pfx_overflow, VYB_PFX_SLOTS);
     }
     fflush(stdout); fprintf(stdout, "str_stats: live=%zu tombs=%zu cap=%zu retained_pool=%zu live_bytes=%zu big=%zu\n",
             vyb_str_live, vyb_str_tombs, cap, g_vyb_pool_retained, live_bytes, live_big);
