@@ -54,6 +54,22 @@ public:
     void declare(const std::string& name, unsigned line, unsigned col) {
         if (name.empty() || frames.empty()) return;
         Frame& f = frames.back();
+        // STEP 141: a SECOND declaration of the same name in the SAME block is the pattern that silently changed a
+        // numeric result in VybForge (a bare assignment `x = ...` reuses the existing binding; a typed declaration
+        // `x<T> = ...` creates a new one that shadows it, and code after the block reads whichever binding it was
+        // resolved against). Flagging it costs nothing and the alternative is a wrong answer that looks like a real one.
+        // Scope note: the linter's frames are per FUNCTION, so this fires for any second declaration of a name
+        // anywhere in the same function -- including a sibling branch of an if/else, which is the exact shape that
+        // changed a numeric result in VybForge (same name declared in the DSA branch, then declared again in the KDA
+        // branch; a bare assignment reuses the first binding, a declaration shadows it). Loop counters that are
+        // re-declared per loop (`i`, `j`, `k`) are the expected, benign majority of the hits.
+        auto prior = f.declaredLoc.find(name);
+        if (f.declared.count(name) && prior != f.declaredLoc.end()) {
+            warn(line, col, "variable '" + name + "' is declared again in the same function (first at line " +
+                            std::to_string(prior->second.first) +
+                            "); a bare assignment (`" + name + " = ...`) reuses the earlier binding while this "
+                            "declaration shadows it");
+        }
         f.declared[name]++;
         if (!f.declaredLoc.count(name)) f.declaredLoc[name] = {line, col};
     }
