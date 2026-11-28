@@ -245,7 +245,26 @@ static ssize_t vyb_raw_write(int fd, const void* buf, size_t count) {
 
 #define VYB_POOL_MIN_BYTES ((size_t)64 * 1024)      // pool blocks >= 64 KiB
 #define VYB_POOL_CLASSES 18                          // 64 KiB .. 32 GiB classes
-#define VYB_POOL_CAP_BYTES ((size_t)8 << 30)         // retain at most 8 GiB
+#define VYB_POOL_CAP_BYTES ((size_t)8 << 30)         // retain at most 8 GiB (default)
+
+// The retention cap is a policy, not a law of the allocator: on a unified-memory box (a GB10 Spark running a model
+// whose weights are already resident in a device slab) 8 GiB of RETAINED free blocks is 8 GiB the page cache cannot
+// have, and the process gets OOM-killed for it. VybForge hit exactly that when its tensor reads moved to
+// Vec<UInt8> (12.6 MB per group, returned per call, pooled per call). VYB_POOL_CAP_MB overrides the cap; 0 turns
+// retention off entirely (every free goes straight back to libc).
+static size_t vyb_pool_cap_bytes(void) {
+    static size_t cached = (size_t)-1;
+    if (cached != (size_t)-1) return cached;
+    size_t cap = VYB_POOL_CAP_BYTES;
+    const char* e = getenv("VYB_POOL_CAP_MB");
+    if (e && *e) {
+        long mb = atol(e);
+        if (mb < 0) mb = 0;
+        cap = (size_t)mb << 20;
+    }
+    cached = cap;
+    return cached;
+}
 
 typedef struct VybPoolNode {
     struct VybPoolNode* next;
@@ -418,7 +437,7 @@ VYB_WEAK void __vyb_pool_free(void* p) {
         vyb_strq_push(p);
         return;
     }
-    if (size >= VYB_POOL_MIN_BYTES && g_vyb_pool_retained + size <= VYB_POOL_CAP_BYTES) {
+    if (size >= VYB_POOL_MIN_BYTES && g_vyb_pool_retained + size <= vyb_pool_cap_bytes()) {
         size_t cls = vyb_pool_class_of(size);
         VybPoolNode* n = (VybPoolNode*)p;
         n->next = g_vyb_pool_buckets[cls];
