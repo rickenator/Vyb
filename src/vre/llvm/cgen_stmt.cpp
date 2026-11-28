@@ -1775,6 +1775,12 @@ void LLVMCodegen::codegenMatch(vyb::ast::MatchStatement* node, llvm::AllocaInst*
         std::string pendingOptionalPayload;
         std::shared_ptr<vyb::ast::TypeNode> pendingOptionalPayloadType;
         std::vector<llvm::AllocaInst*> armRetainedStringBindings;
+        // STEP 129: arm-scoped bindings whose payload is a Vec of primitive scalars. Binding the payload out of the
+        // optional COPIES it (copyOwnedValueForBinding), and the arm-scoped binding is dropped without running the
+        // scope cleanup -- so that copy leaked one whole buffer per arm entry (VybForge: ~17 MB per 12.6 MB read,
+        // probe_u8_shapes.vyb shape A). These are reclaimed when the arm falls through, exactly like the retained
+        // String bindings above.
+        std::vector<llvm::AllocaInst*> armOwnedVecBindings;
         llvm::Value* isMatch = nullptr;
         if (matchedOptional) {
             // Native `T?`: branch on the present flag (field 1). `nil` is the
@@ -2058,6 +2064,22 @@ void LLVMCodegen::codegenMatch(vyb::ast::MatchStatement* node, llvm::AllocaInst*
                 // retained here, or the temp's cleanup frees the buffer while
                 // this binding (and anything moved out of it) still references
                 // it — the __vyb_exec_output use-after-free.
+                // A Vec of PRIMITIVE SCALARS (Vec<UInt8> and friends): the binding copy owns a plain data buffer.
+                // Decided locally from the AST element type -- isPrimitiveScalarElem lives in cgen_ownership.cpp as
+                // a file-static, and a Vec<String> payload must NOT come here (its elements need per-element release,
+                // which the String path above already handles).
+                if (!isVybStringStructType(payload->getType())) {
+                    const vyb::ast::TypeNode* vecAst = pendingOptionalPayloadType.get();
+                    const vyb::ast::TypeNode* elemAst = vecAst ? vecElementTypeNode(vecAst) : nullptr;
+                    if (auto* en = dynamic_cast<const ast::TypeName*>(elemAst)) {
+                        std::string ename = en->identifier ? en->identifier->name : "";
+                        if (ename == "Int" || ename == "Int8" || ename == "Int16" || ename == "Int32" ||
+                            ename == "Int64" || ename == "UInt" || ename == "UInt8" || ename == "UInt16" ||
+                            ename == "UInt32" || ename == "UInt64" || ename == "Float" || ename == "Bool") {
+                            armOwnedVecBindings.push_back(alloca);
+                        }
+                    }
+                }
                 if (isVybStringStructType(payload->getType())) {
                     if (scrutineeIsIoIntrinsic) {
                         // The io-intrinsic scrutinee's buffer is born with refs=1
@@ -2128,6 +2150,13 @@ void LLVMCodegen::codegenMatch(vyb::ast::MatchStatement* node, llvm::AllocaInst*
             }
         }
         armRetainedStringBindings.clear();
+        // STEP 130 REVERT: freeing the arm-scoped Vec<scalar> payload here SEGFAULTED the engine (both ranks) while
+        // the isolated probes were clean -- the binding's alloca is ALSO in valueTypeMap, so the ordinary scope
+        // cleanup reclaims the same buffer and this becomes a double free. The leak is real (probe_u8_shapes shape A
+        // grew ~17 MB per 12.6 MB read before this attempt and plateaued with it), but the fix has to make the
+        // ownership single-owner, not free from both ends. Left disabled, with the list kept so the next attempt
+        // starts from the recorded shape.
+        armOwnedVecBindings.clear();
         // Scoped destructured field bindings per case arm.
         namedValues = std::move(savedCaseNamedValues);
 
@@ -2181,7 +2210,12 @@ void LLVMCodegen::codegenMatch(vyb::ast::MatchStatement* node, llvm::AllocaInst*
         if (matchTemp && scrutineeIsIoIntrinsic && !handledByCleanup) {
             VYB_CDBG << "DEBUG: reclaiming match temp optional payload" << std::endl;
             if (auto* tmpSt = llvm::dyn_cast<llvm::StructType>(matchTemp->getAllocatedType())) {
-                if (tmpSt->getNumElements() >= 2 && tmpSt->getElementType(0)->isStructTy() &&
+                // The payload must be a VEC ({ptr, len, cap} -- THREE fields), not a String ({ptr, len} -- two).
+                // Both optionals match the outer shape, and freeing a String buffer with libc free() corrupts the
+                // heap: the engine segfaulted in prefill until this field count was added (STRING payloads are
+                // registry-managed and must be released with __vyb_string_release).
+                auto* innerSt = llvm::dyn_cast<llvm::StructType>(tmpSt->getElementType(0));
+                if (tmpSt->getNumElements() >= 2 && innerSt && innerSt->getNumElements() == 3 &&
                     tmpSt->getElementType(1)->isIntegerTy(1)) {
                     llvm::Value* tmpOpt = builder->CreateLoad(matchTemp->getAllocatedType(), matchTemp,
                                                               "match.tmp.opt");
