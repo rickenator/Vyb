@@ -1396,6 +1396,31 @@ std::string declarationNameFromLine(const std::string& line) {
     if (!name.empty()) return name;
     name = takeIdentifierAfterKeyword(line, "class");
     if (!name.empty()) return name;
+    // A type alias is spelled `type<Underlying> AliasName;` -- the name that can be SHARED is the identifier
+    // AFTER the closing '>', not the one directly after the keyword (there is none). Without this branch a
+    // `share(all)` alias never receives a visibility entry, so `import m::{Alias}` fails "is not exported"
+    // even though the alias is declared, which is what blocked naming VybForge's byte buffer `Bytes`.
+    if (startsWithWord(line, "type")) {
+        size_t open = line.find('<');
+        if (open != std::string::npos) {
+            size_t close = line.rfind('>');
+            if (close != std::string::npos && close > open) {
+                size_t pos = close + 1;
+                while (pos < line.size() && std::isspace(static_cast<unsigned char>(line[pos]))) ++pos;
+                size_t start = pos;
+                while (pos < line.size() &&
+                       (std::isalnum(static_cast<unsigned char>(line[pos])) || line[pos] == '_')) ++pos;
+                if (pos > start) {
+                    size_t after = pos;
+                    while (after < line.size() &&
+                           std::isspace(static_cast<unsigned char>(line[after]))) ++after;
+                    if (after < line.size() && (line[after] == ';' || line[after] == '=')) {
+                        return line.substr(start, pos - start);
+                    }
+                }
+            }
+        }
+    }
     name = takeIdentifierAfterKeyword(line, "type");
     if (!name.empty()) return name;
     name = takeIdentifierAfterKeyword(line, "fn");
