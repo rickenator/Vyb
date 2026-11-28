@@ -708,6 +708,7 @@ private:
     void handleVecResize(vyb::ast::CallExpression* node, llvm::Value* vecPtr, llvm::Type* vecStructType);
     void handleVecGetArray(vyb::ast::CallExpression* node, llvm::Value* vecPtr, llvm::Type* vecStructType);
     void handleVecGetVec(vyb::ast::CallExpression* node, llvm::Value* vecPtr, llvm::Type* vecStructType);
+    void handleVecSlice(vyb::ast::CallExpression* node, llvm::Value* vecPtr, llvm::Type* vecStructType);
 
     // String type methods
     void handleStringMethod(vyb::ast::CallExpression* node, const std::string& objectName, const std::string& methodName);

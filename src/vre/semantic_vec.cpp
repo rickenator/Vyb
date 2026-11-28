@@ -443,6 +443,16 @@ void SemanticAnalyzer::handleVecMethodCall(ast::CallExpression* node, const std:
         setType(node,  intType ? std::shared_ptr<ast::TypeNode>(intType->clone()) : nullptr);
         setType(node,  std::shared_ptr<ast::TypeNode>(std::move(intType)));
 
+    } else if (methodName == "slice") {
+        // slice(start, count) -> Vec<T>: a bulk element-range copy returning a fresh, owned Vec of the
+        // RECEIVER's own type (cgen_vec.cpp handleVecSlice emits one malloc + one memcpy).
+        if (node->arguments.size() != 2) {
+            addError("Vec::slice expects exactly 2 arguments (start, count)", node);
+            return;
+        }
+        if (vecTypeNode) { setType(node, cloneTypeNode(vecTypeNode)); return; }
+        addError("Vec::slice could not determine the receiver type", node);
+
     } else if (methodName == "last" || methodName == "peek") {
         // last()/peek() -> T (last element, read-only: no removal, no mutation).
         if (node->arguments.size() != 0) {
@@ -539,6 +549,14 @@ void SemanticAnalyzer::handleVecMethodCallOnMember(ast::CallExpression* node, as
             setType(node,  vecGetResultType(node->loc, elementType));
             setType(node,  typeOf(node) ? std::shared_ptr<ast::TypeNode>(typeOf(node)->clone()) : nullptr);
         }
+
+    } else if (methodName == "slice") {
+        if (node->arguments.size() != 2) {
+            addError("Vec::slice expects exactly 2 arguments (start, count)", node);
+            return;
+        }
+        if (vecType) { setType(node, cloneTypeNode(vecType)); return; }
+        addError("Vec::slice could not determine the receiver type", node);
 
     } else if (methodName == "last" || methodName == "peek") {
         // last()/peek() -> T (last element, read-only: no removal, no mutation).

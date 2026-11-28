@@ -73,6 +73,8 @@ void LLVMCodegen::handleVecMethod(vyb::ast::CallExpression* node, const std::str
         handleVecGetArray(node, vecPtr, vecStructType);
     } else if (methodName == "get_vec") {
         handleVecGetVec(node, vecPtr, vecStructType);
+    } else if (methodName == "slice") {
+        handleVecSlice(node, vecPtr, vecStructType);
     } else {
         logError(node->loc, "Unknown Vec method: " + methodName);
         m_currentLLVMValue = nullptr;
@@ -1724,6 +1726,97 @@ void LLVMCodegen::handleVecGetArray(vyb::ast::CallExpression* node, llvm::Value*
 
     // For now, return the number of elements that would be copied
     m_currentLLVMValue = vecSize;
+}
+
+// `v.slice(start, count)` -- a BULK element-range copy: ONE malloc + ONE memcpy, returning a fresh
+// Vec that owns its buffer (length == capacity == count, clamped to the source's bounds).
+//
+// Why this belongs in the compiler (VybForge STEP 138): a loader that materialises per-layer vectors
+// out of a flat cache was writing them element by element -- six vectors per layer, ~65,000 pushes,
+// 8 ms of the decode step's per-layer budget, 272 ms/step in total. No amount of careful Vyb source
+// can turn an element-wise push loop into a memcpy, so the range copy has to be a primitive. It is
+// also the natural twin of `get_vec` above, which only SIMULATES the transfer.
+void LLVMCodegen::handleVecSlice(vyb::ast::CallExpression* node, llvm::Value* vecPtr, llvm::Type* vecStructType) {
+    if (node->arguments.size() != 2) {
+        logError(node->loc, "Vec::slice expects exactly 2 arguments (start, count)");
+        m_currentLLVMValue = nullptr;
+        return;
+    }
+    llvm::Type* elemTy = vecElementTypeFromReceiver(node);
+    uint64_t stride = 8;
+    if (elemTy) {
+        llvm::DataLayout dataLayout(module.get());
+        stride = dataLayout.getTypeAllocSize(elemTy);
+        if (stride == 0) stride = 8;
+    }
+    llvm::Type* i64 = llvm::Type::getInt64Ty(*context);
+    llvm::Type* ptrTy = llvm::PointerType::get(*context, 0);
+
+    node->arguments[0]->accept(*this);
+    llvm::Value* startV = m_currentLLVMValue;
+    if (!startV) { m_currentLLVMValue = nullptr; return; }
+    if (startV->getType()->isIntegerTy() && startV->getType() != i64)
+        startV = builder->CreateSExtOrTrunc(startV, i64, "slice.start");
+    node->arguments[1]->accept(*this);
+    llvm::Value* countV = m_currentLLVMValue;
+    if (!countV) { m_currentLLVMValue = nullptr; return; }
+    if (countV->getType()->isIntegerTy() && countV->getType() != i64)
+        countV = builder->CreateSExtOrTrunc(countV, i64, "slice.count");
+
+    llvm::Value* sizeFieldPtr = builder->CreateStructGEP(vecStructType, vecPtr, 1, "slice.size_ptr");
+    llvm::Value* srcLen = builder->CreateLoad(i64, sizeFieldPtr, "slice.len");
+    llvm::Value* dataFieldPtr = builder->CreateStructGEP(vecStructType, vecPtr, 0, "slice.data_ptr");
+    llvm::Value* srcData = builder->CreateLoad(ptrTy, dataFieldPtr, "slice.data");
+
+    llvm::Value* zero = llvm::ConstantInt::get(i64, 0);
+    // start = min(max(start, 0), len)
+    llvm::Value* startClamped = builder->CreateSelect(
+        builder->CreateICmpSLT(startV, zero), zero, startV, "slice.start_pos");
+    startClamped = builder->CreateSelect(
+        builder->CreateICmpSGT(startClamped, srcLen), srcLen, startClamped, "slice.start_in");
+    // count = max(min(count, len - start), 0)
+    llvm::Value* avail = builder->CreateSub(srcLen, startClamped, "slice.avail");
+    llvm::Value* countClamped = builder->CreateSelect(
+        builder->CreateICmpSGT(countV, avail), avail, countV, "slice.count_in");
+    countClamped = builder->CreateSelect(
+        builder->CreateICmpSLT(countClamped, zero), zero, countClamped, "slice.count_pos");
+
+    llvm::Value* bytes = builder->CreateMul(
+        countClamped, llvm::ConstantInt::get(i64, stride), "slice.bytes");
+    // malloc(0) is implementation-defined; always hand back a real (possibly unused) slot.
+    llvm::Value* allocBytes = builder->CreateSelect(
+        builder->CreateICmpEQ(countClamped, zero),
+        llvm::ConstantInt::get(i64, stride), bytes, "slice.alloc_bytes");
+
+    llvm::FunctionType* mallocType = llvm::FunctionType::get(ptrTy, {i64}, false);
+    llvm::Function* mallocFunc = module->getFunction("malloc");
+    if (!mallocFunc)
+        mallocFunc = llvm::Function::Create(mallocType, llvm::Function::ExternalLinkage, "malloc", module.get());
+    llvm::Value* fresh = builder->CreateCall(mallocFunc, {allocBytes}, "slice.fresh");
+
+    llvm::FunctionType* memcpyType = llvm::FunctionType::get(ptrTy, {ptrTy, ptrTy, i64}, false);
+    llvm::Function* memcpyFunc = module->getFunction("memcpy");
+    if (!memcpyFunc)
+        memcpyFunc = llvm::Function::Create(memcpyType, llvm::Function::ExternalLinkage, "memcpy", module.get());
+    llvm::Value* srcOffBytes = builder->CreateMul(
+        startClamped, llvm::ConstantInt::get(i64, stride), "slice.src_off");
+    llvm::Value* srcPtr = builder->CreateGEP(llvm::Type::getInt8Ty(*context), srcData, srcOffBytes, "slice.src");
+    // Guard the memcpy on a non-zero byte count: passing 0 bytes with a null-ish pointer is legal but
+    // some callers pass an empty Vec whose data pointer is still the empty-singleton.
+    llvm::BasicBlock* doCopyBB = llvm::BasicBlock::Create(*context, "slice.copy", builder->GetInsertBlock()->getParent());
+    llvm::BasicBlock* afterBB = llvm::BasicBlock::Create(*context, "slice.after");
+    builder->CreateCondBr(builder->CreateICmpUGT(bytes, zero), doCopyBB, afterBB);
+    builder->SetInsertPoint(doCopyBB);
+    builder->CreateCall(memcpyFunc, {fresh, srcPtr, bytes});
+    builder->CreateBr(afterBB);
+    afterBB->insertInto(builder->GetInsertBlock()->getParent());
+    builder->SetInsertPoint(afterBB);
+
+    llvm::Value* out = llvm::UndefValue::get(vecStructType);
+    out = builder->CreateInsertValue(out, fresh, 0, "slice.ptr");
+    out = builder->CreateInsertValue(out, countClamped, 1, "slice.slen");
+    out = builder->CreateInsertValue(out, countClamped, 2, "slice.scap");
+    m_currentLLVMValue = out;
 }
 
 void LLVMCodegen::handleVecGetVec(vyb::ast::CallExpression* node, llvm::Value* vecPtr, llvm::Type* vecStructType) {

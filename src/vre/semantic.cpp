@@ -152,7 +152,7 @@ static bool isBuiltinVecMethodName(const std::string& methodName) {
            methodName == "clear" || methodName == "is_empty" ||
            methodName == "capacity" || methodName == "concat" ||
            methodName == "contains" || methodName == "remove_at" ||
-           methodName == "get_vec";
+           methodName == "get_vec" || methodName == "slice";
 }
 
 // `last()`/`peek()` are Vec tail-accessors, but unlike the names above they are

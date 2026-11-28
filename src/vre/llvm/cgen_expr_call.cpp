@@ -5252,14 +5252,14 @@ void LLVMCodegen::visit(vyb::ast::CallExpression *node) {
                 if (isVecVar || (!isTupleVar && !isStringVar && (methodName == "push" || methodName == "pop" || methodName == "get" ||
                     methodName == "push_array" || methodName == "to_array" || methodName == "get_array" ||
                     methodName == "clear" || methodName == "is_empty" || methodName == "capacity" ||
-                    methodName == "remove_at" || methodName == "get_vec"))) {
+                    methodName == "remove_at" || methodName == "get_vec" || methodName == "slice"))) {
                     // These methods are Vec-specific or we couldn't determine type
                     if (methodName == "push" || methodName == "pop" || methodName == "len" || methodName == "get" || methodName == "set" ||
                         methodName == "push_array" || methodName == "to_array" || methodName == "get_array" ||
                         methodName == "clear" || methodName == "is_empty" || methodName == "capacity" ||
                         methodName == "concat" || methodName == "contains" || methodName == "remove_at" ||
                         methodName == "last" || methodName == "peek" ||
-                        methodName == "get_vec") {
+                        methodName == "get_vec" || methodName == "slice") {
                         // By-ref receiver (their<Vec<T>> / my<Vec<T>> / ...): the
                         // named slot holds a `Vec*` (a mutable borrow), so load that
                         // pointer and operate on it directly, rather than treating the
@@ -5477,7 +5477,7 @@ void LLVMCodegen::visit(vyb::ast::CallExpression *node) {
                 methodName == "push_array" || methodName == "to_array" || methodName == "get_array" ||
                 methodName == "clear" || methodName == "is_empty" || methodName == "capacity" ||
                 methodName == "concat" || methodName == "contains" || methodName == "remove_at" ||
-                methodName == "get_vec" ||
+                methodName == "get_vec" || methodName == "slice" ||
                 ((methodName == "last" || methodName == "peek") && mcObjIsVec)) {
                 // Evaluate the object in "LHS mode" (pointer mode) to get a pointer to the Vec field.
                 // Without this, evaluating `s.items` loads a copy of the Vec struct and mutations
