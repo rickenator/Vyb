@@ -1819,7 +1819,15 @@ void LLVMCodegen::handleVecSlice(vyb::ast::CallExpression* node, llvm::Value* ve
     m_currentLLVMValue = out;
 }
 
+// `get_vec` was a SILENT STUB: it set the destination Vec's size field and copied no data, so a caller
+// that reached for a bulk transfer got a correctly-sized Vec full of whatever the allocator handed back --
+// the worst kind of wrong answer. There is exactly one honest implementation now, `slice(start, count)`.
 void LLVMCodegen::handleVecGetVec(vyb::ast::CallExpression* node, llvm::Value* vecPtr, llvm::Type* vecStructType) {
+    logError(node->loc,
+             "Vec::get_vec is not implemented (it never copied data); use v.slice(start, count)");
+    m_currentLLVMValue = nullptr;
+    (void)vecPtr; (void)vecStructType;
+    return;
     if (node->arguments.size() != 1) {
         logError(node->loc, "Vec::get_vec expects exactly 1 argument (target Vec)");
         m_currentLLVMValue = nullptr;
