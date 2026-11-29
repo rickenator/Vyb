@@ -357,7 +357,7 @@ void LLVMCodegen::handleVecPush(vyb::ast::CallExpression* node, llvm::Value* vec
         mallocFunc = llvm::Function::Create(mallocType, llvm::Function::ExternalLinkage, "malloc", module.get());
     }
     llvm::Value* newDataPtr = builder->CreateCall(mallocFunc, {allocSize}, "vec.new_data");
-    emitAllocTally(allocSize, node ? node->loc.line : 0);
+    emitAllocTally(allocSize, node ? node->loc.line : 0, node ? node->loc.filePath : std::string());
 
     // If there was old data, copy it (using memcpy if size > 0)
     llvm::Value* hasData = builder->CreateICmpNE(currentSize, llvm::ConstantInt::get(llvm::Type::getInt64Ty(*context), 0), "vec.has_data");
@@ -1740,7 +1740,7 @@ void LLVMCodegen::handleVecGetArray(vyb::ast::CallExpression* node, llvm::Value*
 // VybForge STEP 144: after every Vec buffer allocation, call the runtime's fixed-table tally with this source line as
 // the site id. Off unless VYB_ALLOC_TRACE is set; the call is two loads and an increment when it is on, so it is cheap
 // enough to leave in the hot loop while chasing a growth that has survived every other instrument.
-void LLVMCodegen::emitAllocTally(llvm::Value* bytesVal, unsigned line) {
+void LLVMCodegen::emitAllocTally(llvm::Value* bytesVal, unsigned line, const std::string& filePath) {
     if (!bytesVal) return;
     // COMPILE-TIME gate (VybForge STEP 144a): with VYB_ALLOC_TRACE unset the compiler emits NOTHING, so the default
     // build is byte-for-byte what it was before this instrument existed. That matters because the runtime-gated version
@@ -1753,9 +1753,24 @@ void LLVMCodegen::emitAllocTally(llvm::Value* bytesVal, unsigned line) {
         llvm::FunctionType* ft = llvm::FunctionType::get(llvm::Type::getVoidTy(*context), {i64, i64}, false);
         tally = llvm::Function::Create(ft, llvm::Function::ExternalLinkage, "__vyb_alloc_tally", module.get());
     }
+    // A site id is (file hash) * 1e6 + line, so the dump can say `glm_serve.vyb:2039` instead of a bare line that is
+    // ambiguous across five modules. The hash is computed here, at COMPILE time, from the node's own source path.
+    uint64_t fh = 0;
+    for (unsigned char ch : filePath) fh = fh * 131u + ch;
+    fh &= 0xFFFFFFu;
+    if (fh == 0) fh = 1;
+    long site = (long)(fh * 1000000ull) + (long)(line % 1000000u);
+    llvm::Function* fileFn = module->getFunction("__vyb_alloc_file");
+    if (!fileFn) {
+        llvm::FunctionType* fft = llvm::FunctionType::get(llvm::Type::getVoidTy(*context),
+                                                          {i64, llvm::PointerType::get(*context, 0)}, false);
+        fileFn = llvm::Function::Create(fft, llvm::Function::ExternalLinkage, "__vyb_alloc_file", module.get());
+    }
+    llvm::Value* nameStr = builder->CreateGlobalString(filePath, "tally.file");
+    builder->CreateCall(fileFn, {llvm::ConstantInt::get(i64, (uint64_t)fh), nameStr});
     llvm::Value* bv = bytesVal;
     if (bv->getType() != i64) bv = builder->CreateSExtOrTrunc(bv, i64, "tally.bytes");
-    builder->CreateCall(tally, {bv, llvm::ConstantInt::get(i64, (uint64_t)line)});
+    builder->CreateCall(tally, {bv, llvm::ConstantInt::get(i64, (uint64_t)site)});
 }
 
 void LLVMCodegen::handleVecSlice(vyb::ast::CallExpression* node, llvm::Value* vecPtr, llvm::Type* vecStructType) {
@@ -1815,7 +1830,7 @@ void LLVMCodegen::handleVecSlice(vyb::ast::CallExpression* node, llvm::Value* ve
     if (!mallocFunc)
         mallocFunc = llvm::Function::Create(mallocType, llvm::Function::ExternalLinkage, "malloc", module.get());
     llvm::Value* fresh = builder->CreateCall(mallocFunc, {allocBytes}, "slice.fresh");
-    emitAllocTally(allocBytes, node->loc.line);
+    emitAllocTally(allocBytes, node->loc.line, node->loc.filePath);
 
     llvm::FunctionType* memcpyType = llvm::FunctionType::get(ptrTy, {ptrTy, ptrTy, i64}, false);
     llvm::Function* memcpyFunc = module->getFunction("memcpy");

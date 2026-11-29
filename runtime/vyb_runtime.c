@@ -825,6 +825,7 @@ static vyb_alloc_slot g_vyb_alloc[VYB_ALLOC_SITES];
 static int g_vyb_alloc_on = -1;
 VYB_WEAK void vyb_alloc_dump(void);
 VYB_WEAK void __vyb_alloc_tally(long bytes, long site);
+VYB_WEAK void __vyb_alloc_file(long hash, const char* name);
 
 static int vyb_alloc_enabled(void) {
     if (g_vyb_alloc_on < 0) g_vyb_alloc_on = (getenv("VYB_ALLOC_TRACE") != NULL) ? 1 : 0;
@@ -833,6 +834,29 @@ static int vyb_alloc_enabled(void) {
         if (!reg) { reg = 1; atexit(vyb_alloc_dump); }
     }
     return g_vyb_alloc_on;
+}
+
+#define VYB_ALLOC_FILES 256
+static struct { long hash; const char* name; } g_vyb_alloc_files[VYB_ALLOC_FILES];
+
+// __vyb_alloc_file(hash, name): remember which MODULE a site id belongs to. Called once per allocation site at run time
+// (idempotent, first writer wins), so the dump can print `file:line` instead of a bare line number -- the engine is five
+// modules and a line alone is ambiguous (STEP 145).
+VYB_WEAK void __vyb_alloc_file(long hash, const char* name) {
+    if (!name || hash == 0) return;
+    for (int i = 0; i < VYB_ALLOC_FILES; ++i) {
+        long h = g_vyb_alloc_files[i].hash;
+        if (h == hash) return;
+        if (h == 0) { g_vyb_alloc_files[i].hash = hash; g_vyb_alloc_files[i].name = name; return; }
+    }
+}
+
+static const char* vyb_alloc_file_name(long hash) {
+    for (int i = 0; i < VYB_ALLOC_FILES; ++i) {
+        if (g_vyb_alloc_files[i].hash == hash) return g_vyb_alloc_files[i].name;
+        if (g_vyb_alloc_files[i].hash == 0) break;
+    }
+    return "?";
 }
 
 VYB_WEAK void __vyb_alloc_tally(long bytes, long site) {
@@ -861,8 +885,12 @@ VYB_WEAK void vyb_alloc_dump(void) {
             if (best < 0 || g_vyb_alloc[i].bytes > g_vyb_alloc[best].bytes) best = i;
         }
         if (best < 0) break;
-        fprintf(stdout, "  ALLOC site=%ld n=%zu bytes=%zu\n",
-                g_vyb_alloc[best].site, g_vyb_alloc[best].count, g_vyb_alloc[best].bytes);
+        long site = g_vyb_alloc[best].site;
+        long fhash = site / 1000000;
+        long line = site % 1000000;
+        fprintf(stdout, "  ALLOC site=%ld %s:%ld n=%zu bytes=%zu\n",
+                site, vyb_alloc_file_name(fhash), line,
+                g_vyb_alloc[best].count, g_vyb_alloc[best].bytes);
         g_vyb_alloc[best].site = 0;
         g_vyb_alloc[best].count = 0;
         g_vyb_alloc[best].bytes = 0;

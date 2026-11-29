@@ -108,6 +108,7 @@ extern "C" {
     void __vyb_vec_copy_verify(void* src, void* dst, long size, long elemsz);
     void vyb_str_stats(void);
     void __vyb_alloc_tally(long bytes, long site);
+    void __vyb_alloc_file(long hash, const char* name);
     void vyb_alloc_dump(void);
     void* __vyb_string_retain(void* ptr);
     void __vyb_string_release_each(void* arr, int64_t n);
@@ -3452,6 +3453,8 @@ int run_vyb_code(const std::string& source, const std::string& fileName, bool ge
             llvm::orc::ExecutorAddr::fromPtr(&vyb_str_stats), llvm::JITSymbolFlags::Exported);
         runtimeSymbols[mangle("__vyb_alloc_tally")] = llvm::orc::ExecutorSymbolDef(
             llvm::orc::ExecutorAddr::fromPtr(&__vyb_alloc_tally), llvm::JITSymbolFlags::Exported);
+        runtimeSymbols[mangle("__vyb_alloc_file")] = llvm::orc::ExecutorSymbolDef(
+            llvm::orc::ExecutorAddr::fromPtr(&__vyb_alloc_file), llvm::JITSymbolFlags::Exported);
         runtimeSymbols[mangle("vyb_alloc_dump")] = llvm::orc::ExecutorSymbolDef(
             llvm::orc::ExecutorAddr::fromPtr(&vyb_alloc_dump), llvm::JITSymbolFlags::Exported);
         runtimeSymbols[mangle("__vyb_string_register")] = llvm::orc::ExecutorSymbolDef(
