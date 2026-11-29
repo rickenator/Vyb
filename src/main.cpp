@@ -111,6 +111,7 @@ extern "C" {
     void __vyb_alloc_file(long hash, const char* name);
     void __vyb_alloc_snapshot(void);
     void vyb_alloc_dump(void);
+    long __vyb_dontneed(long fd, long off, long len);
     void* __vyb_string_retain(void* ptr);
     void __vyb_string_release_each(void* arr, int64_t n);
     void __vyb_string_retain_each(void* arr, int64_t n);
@@ -3460,6 +3461,8 @@ int run_vyb_code(const std::string& source, const std::string& fileName, bool ge
         // is registered separately from the C symbol: `vyb_alloc_snapshot` in Vyb binds to __vyb_alloc_snapshot here.
         runtimeSymbols[mangle("vyb_alloc_snapshot")] = llvm::orc::ExecutorSymbolDef(
             llvm::orc::ExecutorAddr::fromPtr(&__vyb_alloc_snapshot), llvm::JITSymbolFlags::Exported);
+        runtimeSymbols[mangle("vyb_dontneed")] = llvm::orc::ExecutorSymbolDef(
+            llvm::orc::ExecutorAddr::fromPtr(&__vyb_dontneed), llvm::JITSymbolFlags::Exported);
         runtimeSymbols[mangle("__vyb_alloc_snapshot")] = llvm::orc::ExecutorSymbolDef(
             llvm::orc::ExecutorAddr::fromPtr(&__vyb_alloc_snapshot), llvm::JITSymbolFlags::Exported);
         runtimeSymbols[mangle("vyb_alloc_dump")] = llvm::orc::ExecutorSymbolDef(

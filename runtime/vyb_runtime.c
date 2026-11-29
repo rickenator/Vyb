@@ -315,12 +315,20 @@ static size_t vyb_pool_hash(void* p) {
 
 // Insert/lookup/remove in the live-set. Returns the entry slot for a present
 // pointer, or the empty slot an insert should use (marked by *found == 0).
+// VYB STEP 156: freed blocks are TOMBSTONES (state == 2, ptr != NULL) and this probe used to skip them entirely,
+// so every freed pool block permanently occupied a slot. A decode step allocates thousands of >=64 KiB blocks per
+// layer and frees them again, so the table grew with the TOTAL number of allocations in the process's life -- and
+// every later alloc/free paid a longer probe over a larger table. That is a cost that grows with run length and
+// inflates every window uniformly, which is exactly the shape VybForge chased for a whole session. Reusing the first
+// tombstone on the probe path keeps occupancy at the PEAK LIVE count instead of the cumulative count.
 static VybPoolLive* vyb_live_slot(void* p, int* found) {
     size_t i = vyb_pool_hash(p) & (g_vyb_live_cap - 1);
+    VybPoolLive* tomb = NULL;
     for (;;) {
         VybPoolLive* e = &g_vyb_live[i];
-        if (e->ptr == NULL) { *found = 0; return e; }
+        if (e->ptr == NULL) { *found = 0; return tomb ? tomb : e; }
         if (e->ptr == p) { *found = 1; return e; }
+        if (e->state == 2 && tomb == NULL) tomb = e;
         i = (i + 1) & (g_vyb_live_cap - 1);
     }
 }
@@ -330,20 +338,28 @@ static void vyb_live_insert(void* p, size_t size) {
         size_t ncap = g_vyb_live_cap ? g_vyb_live_cap * 2 : 4096;
         VybPoolLive* nt = (VybPoolLive*)calloc(ncap, sizeof(VybPoolLive));
         if (!nt) return;                        // OOM: block stays unpooled-track, freed via libc path below
+        // Drop tombstones while rehashing and recount: a growing table pays for its dead slots on every probe.
+        size_t live = 0;
         for (size_t i = 0; i < g_vyb_live_cap; i++) {
-            if (g_vyb_live[i].ptr) {
+            if (g_vyb_live[i].ptr && g_vyb_live[i].state != 2) {
                 int found;
                 VybPoolLive* s = vyb_live_slot(g_vyb_live[i].ptr, &found);
                 *s = g_vyb_live[i];
+                live++;
             }
         }
+        g_vyb_live_count = live;
         free(g_vyb_live);
         g_vyb_live = nt;
         g_vyb_live_cap = ncap;
     }
     int found;
     VybPoolLive* s = vyb_live_slot(p, &found);
-    if (!found) { s->ptr = p; s->size = size; s->state = 1; g_vyb_live_count++; }
+    if (!found) {
+        int wasEmpty = (s->ptr == NULL);      // reusing a tombstone does not raise occupancy
+        s->ptr = p; s->size = size; s->state = 1;
+        if (wasEmpty) g_vyb_live_count++;
+    }
     else { s->state = 1; }
 }
 
@@ -895,6 +911,18 @@ VYB_WEAK void __vyb_alloc_snapshot(void) {
         g_vyb_alloc[best].count = 0;
         g_vyb_alloc[best].bytes = 0;
     }
+}
+
+// __vyb_dontneed(fd, off, len) -- drop the page cache for a just-read range.
+//
+// VybForge STEP 158: a weight loader reads tens of GB from the checkpoint and uploads them to a device slab. With the
+// default read path those bytes ALSO stay in the page cache, so the process footprint is slab + cache for the same data
+// -- on a unified-memory box that doubles the cost and the box OOMs at about half the slab size it should support
+// (measured: a 78 GB slab died at 50 GB with the page cache re-filling as fast as the slab grew). Advising DONTNEED on
+// each range right after the read keeps the cache out of it; the data is already on the device by then.
+VYB_WEAK long __vyb_dontneed(long fd, long off, long len) {
+    if (fd < 0 || len <= 0) return -1;
+    return (long)posix_fadvise((int)fd, (off_t)off, (off_t)len, POSIX_FADV_DONTNEED);
 }
 
 VYB_WEAK void vyb_alloc_dump(void) {
@@ -1903,6 +1931,14 @@ VYB_WEAK int64_t __vyb_io_read_bytes_at(int64_t fd, int64_t off, int64_t maxlen,
     out->size = (int64_t)n;
     out->cap = (int64_t)n;
     vyb_file_err = 0;
+    // DROP THE PAGE CACHE FOR THIS RANGE (VybForge STEP 158). A weight loader reads tens of GB through this call and
+    // immediately uploads them to a device slab; keeping the bytes cached as well means paying for the same data twice,
+    // which on a unified-memory box is fatal -- measured: a 78 GB slab fill died at 50 GB because the cache re-filled as
+    // fast as the slab grew, and advising DONTNEED on each range by hand was what let the box survive afterwards.
+    // Opt out with VYB_KEEP_READ_CACHE=1 for a workload that genuinely re-reads the same bytes.
+    if (n > 0 && getenv("VYB_KEEP_READ_CACHE") == NULL) {
+        posix_fadvise((int)fd, (off_t)off, (off_t)n, POSIX_FADV_DONTNEED);
+    }
     return 1;
 }
 
