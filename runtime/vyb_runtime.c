@@ -844,7 +844,13 @@ VYB_WEAK void __vyb_alloc_tally(long bytes, long site);
 VYB_WEAK void __vyb_alloc_file(long hash, const char* name);
 
 static int vyb_alloc_enabled(void) {
-    if (g_vyb_alloc_on < 0) g_vyb_alloc_on = (getenv("VYB_ALLOC_TRACE") != NULL) ? 1 : 0;
+    // EMPTY IS NOT SET: `VYB_ALLOC_TRACE=` (an empty value, which is what an unset-but-forwarded env var becomes in the
+    // launcher) still returns a non-NULL pointer, so the old check turned tracing ON for every run whose scripts
+    // forwarded the variable. Measured: a 45-layer leg was paying tally overhead with nobody asking for it.
+    if (g_vyb_alloc_on < 0) {
+        const char* e = getenv("VYB_ALLOC_TRACE");
+        g_vyb_alloc_on = (e && *e) ? 1 : 0;
+    }
     if (g_vyb_alloc_on == 1) {
         static int reg = 0;
         if (!reg) { reg = 1; atexit(vyb_alloc_dump); }

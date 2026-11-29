@@ -1746,7 +1746,8 @@ void LLVMCodegen::emitAllocTally(llvm::Value* bytesVal, unsigned line, const std
     // build is byte-for-byte what it was before this instrument existed. That matters because the runtime-gated version
     // of this call crashed the engine during the fill while the same binary without the env ran clean -- an instrument
     // that can break the program by being switched on is not safe to leave in the default code path.
-    if (std::getenv("VYB_ALLOC_TRACE") == nullptr) return;
+    const char* e = std::getenv("VYB_ALLOC_TRACE");
+    if (e == nullptr || *e == '\0') return;   // empty is NOT set (see the runtime's vyb_alloc_enabled)
     llvm::Type* i64 = llvm::Type::getInt64Ty(*context);
     llvm::Function* tally = module->getFunction("__vyb_alloc_tally");
     if (!tally) {
