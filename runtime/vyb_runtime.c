@@ -875,6 +875,28 @@ VYB_WEAK void __vyb_alloc_tally(long bytes, long site) {
     }
 }
 
+// __vyb_alloc_snapshot(): print the allocation sites since the LAST snapshot and clear the counts, so a caller that takes
+// one per step separates per-step churn from once-per-process work -- the distinction STEP 146's totals could not make.
+// The file registrations and the site ids survive the clear; only count/bytes reset. No-op unless VYB_ALLOC_TRACE is set.
+VYB_WEAK void __vyb_alloc_snapshot(void) {
+    if (!vyb_alloc_enabled()) return;
+    fprintf(stdout, "ALLOC_STEP\n");
+    for (int rank = 0; rank < 12; ++rank) {
+        int best = -1;
+        for (int i = 0; i < VYB_ALLOC_SITES; ++i) {
+            if (g_vyb_alloc[i].site == 0 || g_vyb_alloc[i].count == 0) continue;
+            if (best < 0 || g_vyb_alloc[i].bytes > g_vyb_alloc[best].bytes) best = i;
+        }
+        if (best < 0) break;
+        long site = g_vyb_alloc[best].site;
+        fprintf(stdout, "  ALLOC_W %s:%ld n=%zu bytes=%zu\n",
+                vyb_alloc_file_name(site / 1000000), site % 1000000,
+                g_vyb_alloc[best].count, g_vyb_alloc[best].bytes);
+        g_vyb_alloc[best].count = 0;
+        g_vyb_alloc[best].bytes = 0;
+    }
+}
+
 VYB_WEAK void vyb_alloc_dump(void) {
     if (g_vyb_alloc_on != 1) return;
     fprintf(stdout, "ALLOC_SITES (site=source line, count, bytes)\n");
