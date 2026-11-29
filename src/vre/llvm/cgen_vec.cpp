@@ -1742,6 +1742,11 @@ void LLVMCodegen::handleVecGetArray(vyb::ast::CallExpression* node, llvm::Value*
 // enough to leave in the hot loop while chasing a growth that has survived every other instrument.
 void LLVMCodegen::emitAllocTally(llvm::Value* bytesVal, unsigned line) {
     if (!bytesVal) return;
+    // COMPILE-TIME gate (VybForge STEP 144a): with VYB_ALLOC_TRACE unset the compiler emits NOTHING, so the default
+    // build is byte-for-byte what it was before this instrument existed. That matters because the runtime-gated version
+    // of this call crashed the engine during the fill while the same binary without the env ran clean -- an instrument
+    // that can break the program by being switched on is not safe to leave in the default code path.
+    if (std::getenv("VYB_ALLOC_TRACE") == nullptr) return;
     llvm::Type* i64 = llvm::Type::getInt64Ty(*context);
     llvm::Function* tally = module->getFunction("__vyb_alloc_tally");
     if (!tally) {
