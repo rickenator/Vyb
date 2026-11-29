@@ -3456,6 +3456,10 @@ int run_vyb_code(const std::string& source, const std::string& fileName, bool ge
             llvm::orc::ExecutorAddr::fromPtr(&__vyb_alloc_tally), llvm::JITSymbolFlags::Exported);
         runtimeSymbols[mangle("__vyb_alloc_file")] = llvm::orc::ExecutorSymbolDef(
             llvm::orc::ExecutorAddr::fromPtr(&__vyb_alloc_file), llvm::JITSymbolFlags::Exported);
+        // Vyb identifiers cannot start with '_' (the lexer makes '__' an UNDERSCORE token), so the language-visible name
+        // is registered separately from the C symbol: `vyb_alloc_snapshot` in Vyb binds to __vyb_alloc_snapshot here.
+        runtimeSymbols[mangle("vyb_alloc_snapshot")] = llvm::orc::ExecutorSymbolDef(
+            llvm::orc::ExecutorAddr::fromPtr(&__vyb_alloc_snapshot), llvm::JITSymbolFlags::Exported);
         runtimeSymbols[mangle("__vyb_alloc_snapshot")] = llvm::orc::ExecutorSymbolDef(
             llvm::orc::ExecutorAddr::fromPtr(&__vyb_alloc_snapshot), llvm::JITSymbolFlags::Exported);
         runtimeSymbols[mangle("vyb_alloc_dump")] = llvm::orc::ExecutorSymbolDef(
