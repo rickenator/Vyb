@@ -931,6 +931,51 @@ VYB_WEAK long __vyb_dontneed(long fd, long off, long len) {
     return (long)posix_fadvise((int)fd, (off_t)off, (off_t)len, POSIX_FADV_DONTNEED);
 }
 
+// __vyb_pread_into(fd, off, dst, n): read n bytes at absolute off DIRECTLY into a caller-supplied address.
+// The returned-container path (read_bytes_at -> Vec<UInt8>) retains roughly half of every buffer it returns, which
+// made a 45-layer weight fill leak ~1.8 GB per layer and die at a 47 GB slab on a 121 GiB box. This entry point
+// has no container to leak: the caller hands the destination (on the Grace side a device pointer is host-addressable
+// under unified memory) and the kernel copies straight into it. Returns the byte count, or -1.
+// __vyb_scratch_get(n): one process-wide host scratch buffer, grown to at least n bytes and never freed.
+// Pairs with __vyb_pread_into for a fill that copies tensors into a device slab: the buffer is allocated ONCE
+// instead of returning a fresh container per tensor (which Vyb retains -- ~1.8 GB lost per layer of a fill).
+// __vyb_scratch_get_to(out, n): the pointer is handed back through an OUT PARAMETER, because a Vyb `CInt` return is
+// 32 bits and truncates a 64-bit address (measured: the same call returned -1572405728, and every pread into it then
+// failed with EFAULT). cuMemAlloc-style out-params are the idiom that works.
+VYB_WEAK long __vyb_scratch_get_to(long* out, long n) {
+    static void* buf = NULL;
+    static long cap = 0;
+    if (n > cap) {
+        void* nb = realloc(buf, (size_t)n);
+        if (!nb) { if (out) *out = 0; return 0; }
+        buf = nb;
+        cap = n;
+    }
+    if (out) *out = (long)buf;
+    return cap;
+}
+
+VYB_WEAK long __vyb_scratch_get(long n) {
+    static void* buf = NULL;
+    static long cap = 0;
+    if (n <= 0) return (long)buf;
+    if (n <= cap) return (long)buf;
+    void* nb = realloc(buf, (size_t)n);
+    if (!nb) return 0;
+    buf = nb;
+    cap = n;
+    return (long)buf;
+}
+
+VYB_WEAK long __vyb_pread_into(long fd, long off, long dst, long n) {
+    if (fd < 0) return -9;          // frozen errno codes make a silent -1 diagnosable from Vyb
+    if (dst == 0) return -14;
+    if (n <= 0) return -22;
+    ssize_t got = pread((int)fd, (void*)dst, (size_t)n, (off_t)off);
+    if (got < 0) return -(long)errno;
+    return (long)got;
+}
+
 VYB_WEAK void vyb_alloc_dump(void) {
     if (g_vyb_alloc_on != 1) return;
     fprintf(stdout, "ALLOC_SITES (site=source line, count, bytes)\n");
@@ -1942,8 +1987,15 @@ VYB_WEAK int64_t __vyb_io_read_bytes_at(int64_t fd, int64_t off, int64_t maxlen,
     // which on a unified-memory box is fatal -- measured: a 78 GB slab fill died at 50 GB because the cache re-filled as
     // fast as the slab grew, and advising DONTNEED on each range by hand was what let the box survive afterwards.
     // Opt out with VYB_KEEP_READ_CACHE=1 for a workload that genuinely re-reads the same bytes.
-    if (n > 0 && getenv("VYB_KEEP_READ_CACHE") == NULL) {
-        posix_fadvise((int)fd, (off_t)off, (off_t)n, POSIX_FADV_DONTNEED);
+    // DEFAULT: KEEP the cache. The bracketed A/B (VybForge STEP 165, C-D-D-C interleaved on one binary) measured
+    // DONTNEED at 18,472 ms median against 12,924 ms cached -- dropping the range costs ~43%, the opposite of what a
+    // single un-bracketed leg suggested. Opt IN to dropping with VYB_DROP_READ_CACHE=1 (for a huge one-shot fill where
+    // the page cache would otherwise starve the device slab).
+    {
+        const char* drop = getenv("VYB_DROP_READ_CACHE");
+        if (n > 0 && drop && *drop && *drop != '0') {
+            posix_fadvise((int)fd, (off_t)off, (off_t)n, POSIX_FADV_DONTNEED);
+        }
     }
     return 1;
 }

@@ -110,6 +110,9 @@ extern "C" {
     void __vyb_alloc_tally(long bytes, long site);
     void __vyb_alloc_file(long hash, const char* name);
     void __vyb_alloc_snapshot(void);
+    long __vyb_pread_into(long fd, long off, long dst, long n);
+    long __vyb_scratch_get(long n);
+    long __vyb_scratch_get_to(long* out, long n);
     void vyb_alloc_dump(void);
     long __vyb_dontneed(long fd, long off, long len);
     void* __vyb_string_retain(void* ptr);
@@ -3465,6 +3468,20 @@ int run_vyb_code(const std::string& source, const std::string& fileName, bool ge
             llvm::orc::ExecutorAddr::fromPtr(&__vyb_dontneed), llvm::JITSymbolFlags::Exported);
         runtimeSymbols[mangle("__vyb_alloc_snapshot")] = llvm::orc::ExecutorSymbolDef(
             llvm::orc::ExecutorAddr::fromPtr(&__vyb_alloc_snapshot), llvm::JITSymbolFlags::Exported);
+        // Vyb identifiers cannot start with '_', so the language-visible alias is registered separately
+        // (same rule as vyb_alloc_snapshot).
+        runtimeSymbols[mangle("vyb_scratch_get_to")] = llvm::orc::ExecutorSymbolDef(
+            llvm::orc::ExecutorAddr::fromPtr(&__vyb_scratch_get_to), llvm::JITSymbolFlags::Exported);
+        runtimeSymbols[mangle("__vyb_scratch_get_to")] = llvm::orc::ExecutorSymbolDef(
+            llvm::orc::ExecutorAddr::fromPtr(&__vyb_scratch_get_to), llvm::JITSymbolFlags::Exported);
+        runtimeSymbols[mangle("vyb_scratch_get")] = llvm::orc::ExecutorSymbolDef(
+            llvm::orc::ExecutorAddr::fromPtr(&__vyb_scratch_get), llvm::JITSymbolFlags::Exported);
+        runtimeSymbols[mangle("__vyb_scratch_get")] = llvm::orc::ExecutorSymbolDef(
+            llvm::orc::ExecutorAddr::fromPtr(&__vyb_scratch_get), llvm::JITSymbolFlags::Exported);
+        runtimeSymbols[mangle("vyb_pread_into")] = llvm::orc::ExecutorSymbolDef(
+            llvm::orc::ExecutorAddr::fromPtr(&__vyb_pread_into), llvm::JITSymbolFlags::Exported);
+        runtimeSymbols[mangle("__vyb_pread_into")] = llvm::orc::ExecutorSymbolDef(
+            llvm::orc::ExecutorAddr::fromPtr(&__vyb_pread_into), llvm::JITSymbolFlags::Exported);
         runtimeSymbols[mangle("vyb_alloc_dump")] = llvm::orc::ExecutorSymbolDef(
             llvm::orc::ExecutorAddr::fromPtr(&vyb_alloc_dump), llvm::JITSymbolFlags::Exported);
         runtimeSymbols[mangle("__vyb_string_register")] = llvm::orc::ExecutorSymbolDef(
