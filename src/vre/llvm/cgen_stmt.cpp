@@ -2,6 +2,7 @@
 
 #include <vyb/parser/ast.hpp>
 #include <set>
+#include <cstdlib>
 #include "vyb/vre/llvm/codegen.hpp"
 #include "vyb/vre/llvm/cgen_internal.hpp"
 #include <llvm/IR/BasicBlock.h>
@@ -2154,7 +2155,7 @@ void LLVMCodegen::codegenMatch(vyb::ast::MatchStatement* node, llvm::AllocaInst*
         // double free was actually the STRING case in the match-temp reclaim (a `String?` payload is {ptr,len} and
         // matched the Vec layout test); with that excluded (three-field check) this reclaim is single-owner here
         // because the arm-scoped binding is never registered for scope cleanup.
-        if (!builder->GetInsertBlock()->getTerminator()) {
+        if (!builder->GetInsertBlock()->getTerminator() && !std::getenv("VYB_NORECLAIM")) {
             for (llvm::AllocaInst* vb : armOwnedVecBindings) {
                 llvm::Value* vv = builder->CreateLoad(vb->getAllocatedType(), vb, "armvec.payload");
                 reclaimVecStorage(vv, vb->getAllocatedType(), nullptr, "armvec");

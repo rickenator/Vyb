@@ -357,6 +357,7 @@ void LLVMCodegen::handleVecPush(vyb::ast::CallExpression* node, llvm::Value* vec
         mallocFunc = llvm::Function::Create(mallocType, llvm::Function::ExternalLinkage, "malloc", module.get());
     }
     llvm::Value* newDataPtr = builder->CreateCall(mallocFunc, {allocSize}, "vec.new_data");
+    emitAllocTally(allocSize, node ? node->loc.line : 0);
 
     // If there was old data, copy it (using memcpy if size > 0)
     llvm::Value* hasData = builder->CreateICmpNE(currentSize, llvm::ConstantInt::get(llvm::Type::getInt64Ty(*context), 0), "vec.has_data");
@@ -1736,6 +1737,22 @@ void LLVMCodegen::handleVecGetArray(vyb::ast::CallExpression* node, llvm::Value*
 // 8 ms of the decode step's per-layer budget, 272 ms/step in total. No amount of careful Vyb source
 // can turn an element-wise push loop into a memcpy, so the range copy has to be a primitive. It is
 // also the natural twin of `get_vec` above, which only SIMULATES the transfer.
+// VybForge STEP 144: after every Vec buffer allocation, call the runtime's fixed-table tally with this source line as
+// the site id. Off unless VYB_ALLOC_TRACE is set; the call is two loads and an increment when it is on, so it is cheap
+// enough to leave in the hot loop while chasing a growth that has survived every other instrument.
+void LLVMCodegen::emitAllocTally(llvm::Value* bytesVal, unsigned line) {
+    if (!bytesVal) return;
+    llvm::Type* i64 = llvm::Type::getInt64Ty(*context);
+    llvm::Function* tally = module->getFunction("__vyb_alloc_tally");
+    if (!tally) {
+        llvm::FunctionType* ft = llvm::FunctionType::get(llvm::Type::getVoidTy(*context), {i64, i64}, false);
+        tally = llvm::Function::Create(ft, llvm::Function::ExternalLinkage, "__vyb_alloc_tally", module.get());
+    }
+    llvm::Value* bv = bytesVal;
+    if (bv->getType() != i64) bv = builder->CreateSExtOrTrunc(bv, i64, "tally.bytes");
+    builder->CreateCall(tally, {bv, llvm::ConstantInt::get(i64, (uint64_t)line)});
+}
+
 void LLVMCodegen::handleVecSlice(vyb::ast::CallExpression* node, llvm::Value* vecPtr, llvm::Type* vecStructType) {
     if (node->arguments.size() != 2) {
         logError(node->loc, "Vec::slice expects exactly 2 arguments (start, count)");
@@ -1793,6 +1810,7 @@ void LLVMCodegen::handleVecSlice(vyb::ast::CallExpression* node, llvm::Value* ve
     if (!mallocFunc)
         mallocFunc = llvm::Function::Create(mallocType, llvm::Function::ExternalLinkage, "malloc", module.get());
     llvm::Value* fresh = builder->CreateCall(mallocFunc, {allocBytes}, "slice.fresh");
+    emitAllocTally(allocBytes, node->loc.line);
 
     llvm::FunctionType* memcpyType = llvm::FunctionType::get(ptrTy, {ptrTy, ptrTy, i64}, false);
     llvm::Function* memcpyFunc = module->getFunction("memcpy");

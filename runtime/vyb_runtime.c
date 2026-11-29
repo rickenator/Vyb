@@ -813,6 +813,62 @@ VYB_WEAK void __vyb_string_register_borrowed(void* p) {
     vyb_string_register_refs(p, 0);
 }
 
+// ============================================================ ALLOCATION SITE TALLY
+// VybForge STEP 144. The port's per-step RSS growth (and its 2x uniform slowdown) survived every bracket and probe:
+// not strings, not the pool, not glibc retention, not loop-scoped Vec locals, not IO. The one instrument left is a
+// per-CALL-SITE tally, so a growing allocation names the line that makes it. Codegen emits a tally call after each
+// Vec buffer malloc with the source line as the site id; the table is fixed (no allocation), the counter is a plain
+// increment, and the whole thing is off unless VYB_ALLOC_TRACE is set -- it must never perturb the thing it measures.
+#define VYB_ALLOC_SITES 4096
+typedef struct { long site; size_t count; size_t bytes; } vyb_alloc_slot;
+static vyb_alloc_slot g_vyb_alloc[VYB_ALLOC_SITES];
+static int g_vyb_alloc_on = -1;
+VYB_WEAK void vyb_alloc_dump(void);
+VYB_WEAK void __vyb_alloc_tally(long bytes, long site);
+
+static int vyb_alloc_enabled(void) {
+    if (g_vyb_alloc_on < 0) g_vyb_alloc_on = (getenv("VYB_ALLOC_TRACE") != NULL) ? 1 : 0;
+    if (g_vyb_alloc_on == 1) {
+        static int reg = 0;
+        if (!reg) { reg = 1; atexit(vyb_alloc_dump); }
+    }
+    return g_vyb_alloc_on;
+}
+
+VYB_WEAK void __vyb_alloc_tally(long bytes, long site) {
+    if (bytes <= 0) return;
+    if (!vyb_alloc_enabled()) return;
+    size_t h = ((size_t)site * 2654435761u) & (VYB_ALLOC_SITES - 1);
+    for (size_t i = 0; i < 64; ++i) {
+        size_t k = (h + i) & (VYB_ALLOC_SITES - 1);
+        long cur = g_vyb_alloc[k].site;
+        if (cur == 0 || cur == site) {
+            g_vyb_alloc[k].site = site;
+            g_vyb_alloc[k].count++;
+            g_vyb_alloc[k].bytes += (size_t)bytes;
+            return;
+        }
+    }
+}
+
+VYB_WEAK void vyb_alloc_dump(void) {
+    if (g_vyb_alloc_on != 1) return;
+    fprintf(stdout, "ALLOC_SITES (site=source line, count, bytes)\n");
+    for (int rank = 0; rank < 20; ++rank) {
+        int best = -1;
+        for (int i = 0; i < VYB_ALLOC_SITES; ++i) {
+            if (g_vyb_alloc[i].site == 0) continue;
+            if (best < 0 || g_vyb_alloc[i].bytes > g_vyb_alloc[best].bytes) best = i;
+        }
+        if (best < 0) break;
+        fprintf(stdout, "  ALLOC site=%ld n=%zu bytes=%zu\n",
+                g_vyb_alloc[best].site, g_vyb_alloc[best].count, g_vyb_alloc[best].bytes);
+        g_vyb_alloc[best].site = 0;
+        g_vyb_alloc[best].count = 0;
+        g_vyb_alloc[best].bytes = 0;
+    }
+}
+
 // Registry + heap diagnostics for the depth-drift investigation: live string
 // entries, tombstones, table capacity, and process RSS. Called from drivers'
 // per-layer loops (VYB_STR_STATS=1 gates the print). Never fails.
