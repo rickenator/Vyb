@@ -907,14 +907,7 @@ regular_array_literal:
             } else {
                 // Plain Identifier (including ownership keywords treated as identifiers)
                 if ((current_id_token.type == TokenType::KEYWORD_VIEW || current_id_token.type == TokenType::KEYWORD_BORROW)) {
-                    size_t next_pos = pos_ + 1;
-                    while (next_pos < tokens_.size() &&
-                           (tokens_[next_pos].type == TokenType::COMMENT ||
-                            tokens_[next_pos].type == TokenType::NEWLINE ||
-                            tokens_[next_pos].type == TokenType::INDENT ||
-                            tokens_[next_pos].type == TokenType::DEDENT)) {
-                        next_pos++;
-                    }
+                    size_t next_pos = next_significant(ident_idx + 1);
                     if (next_pos >= tokens_.size() || tokens_[next_pos].type != TokenType::LPAREN) {
                         throw error(current_id_token,
                             "Prefix '" + current_id_token.lexeme + " expr' syntax is no longer supported. Use '" +

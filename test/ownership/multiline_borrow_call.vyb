@@ -1,0 +1,24 @@
+// @test: borrow and view are recognized at the beginning of multiline arguments
+// @expect-return: 0
+// @execute-jit: true
+import collections
+
+append(x<Int>, items<their<Vec<Int>>>)<Int> -> {
+    items.push(x)
+    return items.len()
+}
+
+value_at(i<Int>, items<their<Vec<Int> const>>)<Int> -> {
+    return items.get(i)
+}
+
+main()<Int> -> {
+    items<Vec<Int>> = Vec<Int>()
+    n<Int> = append(42,
+        borrow(items))
+    v<Int> = value_at(0,
+        // Comments and the continuation newline are skipped before the keyword.
+        view(items))
+    if (n != 1 || v != 42) { return 1 }
+    return 0
+}
