@@ -558,7 +558,7 @@ void LLVMCodegen::visit(vyb::ast::BinaryExpression *node) {
                 m_currentLLVMValue = generateStringComparison(L, R, vyb::TokenType::NOTEQ);
                 break;
             }
-            if (isFloatOp) m_currentLLVMValue = builder->CreateFCmpONE(L, R, "fcmponeqtmp");
+            if (isFloatOp) m_currentLLVMValue = builder->CreateFCmpUNE(L, R, "fcmpuneqtmp");
             else m_currentLLVMValue = builder->CreateICmpNE(L, R, "icmpneqtmp");
             break;
         case vyb::TokenType::LT: // Reverted to vyb::TokenType::LT

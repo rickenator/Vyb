@@ -1,0 +1,25 @@
+// @test: Float inequality with NaN
+// @description: Float != complements == even when either operand is NaN
+// @category: types
+// @expect: pass
+// @expect-return: 0
+
+check_double(zero<Float>)<Bool> -> {
+    nan_value<Float> = zero / zero
+    return nan_value != nan_value && nan_value != 1.0 && 1.0 != nan_value &&
+        !(nan_value == nan_value) && !(nan_value < 1.0) && !(1.0 >= nan_value)
+}
+
+check_single(zero<Float32>)<Bool> -> {
+    nan_value<Float32> = zero / zero
+    one<Float32> = 1.0
+    return nan_value != nan_value && nan_value != one && one != nan_value &&
+        !(nan_value == nan_value) && !(nan_value < one) && !(one >= nan_value)
+}
+
+main()<Int> -> {
+    zero<Float32> = 0.0
+    if (!check_double(0.0)) { return 1 }
+    if (!check_single(zero)) { return 2 }
+    return 0
+}
