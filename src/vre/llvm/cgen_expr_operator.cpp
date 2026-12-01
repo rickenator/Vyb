@@ -137,6 +137,41 @@ void LLVMCodegen::visit(vyb::ast::BinaryExpression *node) {
         return;
     }
 
+    if (node->op.type == TokenType::AND || node->op.type == TokenType::OR) {
+        node->left->accept(*this);
+        llvm::Value* left = m_currentLLVMValue;
+        if (!left || !left->getType()->isIntegerTy(1)) {
+            logError(node->left->loc, "Logical operands must be Bool.");
+            m_currentLLVMValue = nullptr;
+            return;
+        }
+
+        llvm::BasicBlock* leftBlock = builder->GetInsertBlock();
+        llvm::Function* function = leftBlock->getParent();
+        llvm::BasicBlock* rightBlock = llvm::BasicBlock::Create(*context, "logic.rhs", function);
+        llvm::BasicBlock* mergeBlock = llvm::BasicBlock::Create(*context, "logic.merge", function);
+        bool isAnd = node->op.type == TokenType::AND;
+        builder->CreateCondBr(left, isAnd ? rightBlock : mergeBlock, isAnd ? mergeBlock : rightBlock);
+
+        builder->SetInsertPoint(rightBlock);
+        node->right->accept(*this);
+        llvm::Value* right = m_currentLLVMValue;
+        if (!right || !right->getType()->isIntegerTy(1)) {
+            logError(node->right->loc, "Logical operands must be Bool.");
+            m_currentLLVMValue = nullptr;
+            return;
+        }
+        llvm::BasicBlock* rightEnd = builder->GetInsertBlock(); // Nested expressions can end in a new block.
+        builder->CreateBr(mergeBlock);
+
+        builder->SetInsertPoint(mergeBlock);
+        llvm::PHINode* result = builder->CreatePHI(left->getType(), 2, "logic.result");
+        result->addIncoming(left, leftBlock);
+        result->addIncoming(right, rightEnd);
+        m_currentLLVMValue = result;
+        return;
+    }
+
     node->left->accept(*this);
     llvm::Value *L = m_currentLLVMValue;
     vyb::ast::TypeNode* leftTypeNode = typeOfNode(node->left).get(); // Get AST type of left operand
@@ -626,14 +661,6 @@ void LLVMCodegen::visit(vyb::ast::BinaryExpression *node) {
                 if (isUnsigned) m_currentLLVMValue = builder->CreateLShr(L, R, "lshrtmp");
                 else m_currentLLVMValue = builder->CreateAShr(L, R, "ashrtmp");
             }
-            break;
-        // Logical operators (short-circuiting needs careful handling with basic blocks)
-        // For simplicity, this example evaluates both sides. Proper logical ops need control flow.
-        case vyb::TokenType::AND: // Reverted to vyb::TokenType::AND
-             m_currentLLVMValue = builder->CreateAnd(L, R, "andtmp"); // Bitwise AND, assumes L and R are i1
-            break;
-        case vyb::TokenType::OR: // Reverted to vyb::TokenType::OR
-            m_currentLLVMValue = builder->CreateOr(L, R, "ortmp"); // Bitwise OR, assumes L and R are i1
             break;
         default:
             logError(node->loc, "Unsupported binary operator.");

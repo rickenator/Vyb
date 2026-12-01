@@ -1,0 +1,29 @@
+// @test: Boolean operators skip unreachable right operands
+// @category: expressions
+// @expect: pass
+// @expect-return: 0
+
+order<Int> = 0
+
+visit(digit<Int>, result<Bool>)<Bool> -> {
+    order = order * 10 + digit
+    return result
+}
+
+main()<Int> -> {
+    if (visit(1, false) && visit(9, true)) { return 1 }
+    if (order != 1) { return 2 }
+    if (!(visit(2, true) || visit(9, false))) { return 3 }
+    if (order != 12) { return 4 }
+
+    if (!(visit(3, false) || (visit(4, true) && visit(5, true)))) { return 5 }
+    if (order != 12345) { return 6 }
+    absent<Bool?> = Bool?()
+    if (visit(6, true) && (absent else visit(7, false))) { return 7 }
+    if (order != 1234567) { return 8 }
+
+    order = 0
+    while (order < 88 && visit(8, true)) {}
+    if (order != 88) { return 9 }
+    return 0
+}
