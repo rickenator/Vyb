@@ -1893,6 +1893,9 @@ VYB_WEAK int64_t __vyb_io_read_all_opt(int64_t fd, vyb_file_str* out) {
     if (!out) return 0;
     vyb_file_str r = __vyb_file_read_all(fd);
     if (!r.ptr) return 0;
+    // The optional transfers an owned String, as read_at does. The legacy
+    // whole-file primitive returns a buffer registered with zero owners.
+    __vyb_string_retain(r.ptr);
     *out = r;
     return 1;
 }

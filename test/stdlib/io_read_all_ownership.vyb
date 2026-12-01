@@ -1,0 +1,58 @@
+// @test: a file String survives after returning from its optional match arm
+// @expect-return: 0
+// @execute-jit: true
+// @env: VYB_STDLIB=stdlib; VYB_STRQ_MB=1; MALLOC_MMAP_THRESHOLD_=131072
+import io::{open_read, open_write, read_all, read_at, write_str, close}
+
+extern "C" {
+    getpid()<CInt>
+    unlink(path<CString>)<CInt>
+}
+
+read_text(path<String>)<String> -> {
+    match (open_read(path)) {
+        f -> {
+            match (read_all(f)) {
+                body -> { close(f); return body }
+                ? -> { close(f) }
+            }
+        }
+        ? -> { }
+    }
+    return ""
+}
+
+main()<Int> -> {
+    pid<Int> = 0
+    freedom { pid = getpid() as Int }
+    path<String> = "/tmp/vyb-read-all-ownership-" + pid.to_string()
+    expected<String> = "0123456789abcdef"
+    for (i in 0..13) { expected = expected.concat(expected) }
+    match (open_write(path)) {
+        f -> {
+            written<Int> = write_str(f, expected) else -1
+            close(f)
+            if (written != expected.len()) { return 1 }
+        }
+        ? -> { return 2 }
+    }
+
+    actual<String> = read_text(path)
+    if (actual.len() != expected.len()) { return 3 }
+    // Force quarantine eviction so a dangling buffer cannot pass unnoticed.
+    match (open_read(path)) {
+        f -> {
+            for (i in 0..23) {
+                match (read_at(f, 0, 262144)) {
+                    chunk -> { if (chunk.len() != 262144) { close(f); return 4 } }
+                    ? -> { close(f); return 5 }
+                }
+            }
+            close(f)
+        }
+        ? -> { return 6 }
+    }
+    freedom { unlink(path) }
+    if (actual != expected) { return 7 }
+    return 0
+}
