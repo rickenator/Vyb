@@ -1499,6 +1499,25 @@ void LLVMCodegen::visit(vyb::ast::ArrayElementExpression *node) {
         arrayPtr = m_currentLLVMValue;
     }
 
+    // An array-valued expression may produce an LLVM aggregate. A field or
+    // nested array element already has storage, so reuse the load address
+    // without copying the aggregate. Materialize true temporary values once.
+    if (arrayPtr && !m_isLHSOfAssignment && arrayPtr->getType()->isArrayTy()) {
+        if (auto* load = llvm::dyn_cast<llvm::LoadInst>(arrayPtr);
+            load && load->isSimple()) {
+            arrayPtr = load->getPointerOperand();
+        } else {
+            llvm::Function* function = builder->GetInsertBlock()
+                ? builder->GetInsertBlock()->getParent() : nullptr;
+            llvm::Value* storage = createEntryBlockAlloca(function, "array_access.tmp",
+                                                          arrayPtr->getType());
+            if (storage) {
+                builder->CreateStore(arrayPtr, storage);
+            }
+            arrayPtr = storage;
+        }
+    }
+
     // The index is always an R-value (never the assignment target): visit it with
     // the LHS flag cleared so a plain identifier index yields its VALUE, not its
     // alloca. Without this, `a[i]=v` fed the index's alloca pointer straight into

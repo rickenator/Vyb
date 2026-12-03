@@ -1,0 +1,30 @@
+// @test: index a fixed array returned from a field or function
+// @category: arrays, codegen
+// @expect: pass
+// @expect-return: 0
+
+struct FencePair {
+    handles<[Int; 2]>
+}
+
+read_handle(fences<their<FencePair> const>, index<Int>)<Int> -> {
+    return fences.handles[index]
+}
+
+make_handles(value<Int>)<[Int; 2]> -> {
+    return [value, value + 11]
+}
+
+read_temporary(value<Int>, index<Int>)<Int> -> {
+    return make_handles(value)[index]
+}
+
+main()<Int> -> {
+    fences<FencePair> = FencePair { handles = [17, 23] }
+    if (read_handle(borrow(fences), 0) != 17) { return 1 }
+    if (read_handle(borrow(fences), 1) != 23) { return 2 }
+    if (fences.handles[1] != 23) { return 3 }
+    if (read_temporary(17, 0) != 17) { return 4 }
+    if (read_temporary(17, 1) != 28) { return 5 }
+    return 0
+}
