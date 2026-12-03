@@ -625,14 +625,15 @@ bool LLVMCodegen::emitKernelIntrinsic(vyb::ast::CallExpression* node) {
         m_currentLLVMValue = builder->CreateExtractElement(vec, i, "gv.lane");
         return true;
     }
-    // Tensor-core MMA, m16n8k16, row.col, f16 inputs, f32 accumulate:
+    // Tensor-core MMA, m16n8k16, row.col, f16 or bf16 inputs, f32 accumulate:
     // mma_16816(a0, a1, a2, a3, b0, b1, c0, c1, c2, c3, i) -> Float32, element i of D.
-    // a*/b* are UInt32 half2 fragments (PTX mma fragment layout); c* are Float32 accumulators.
+    // a*/b* are packed UInt32 input fragments (PTX mma layout); c* are Float32 accumulators.
     // The intrinsic is readnone, so the 4 calls that read D[0..3] with the same operands
     // collapse into one mma.sync instruction.
-    if (name == "mma_16816") {
+    if (name == "mma_16816" || name == "mma_16816_bf16") {
+        const bool bf16 = name == "mma_16816_bf16";
         if (node->arguments.size() != 11) {
-            logError(node->loc, "mma_16816 takes 11 arguments (a0..a3, b0, b1, c0..c3, i)");
+            logError(node->loc, name + " takes 11 arguments (a0..a3, b0, b1, c0..c3, i)");
             flagHardCodegenError();
             m_currentLLVMValue = nullptr;
             return true;
@@ -642,7 +643,7 @@ bool LLVMCodegen::emitKernelIntrinsic(vyb::ast::CallExpression* node) {
         for (size_t k = 0; k < 6; ++k) {
             llvm::Value* v = argAs(k, int32Type);
             if (!v) { m_currentLLVMValue = nullptr; return true; }
-            ops.push_back(builder->CreateBitCast(v, h2));
+            ops.push_back(bf16 ? v : builder->CreateBitCast(v, h2));
         }
         for (size_t k = 6; k < 10; ++k) {
             llvm::Value* v = argAs(k, f32Ty);
@@ -651,7 +652,8 @@ bool LLVMCodegen::emitKernelIntrinsic(vyb::ast::CallExpression* node) {
         }
         llvm::Value* i = argAs(10, int32Type);
         if (!i) { m_currentLLVMValue = nullptr; return true; }
-        llvm::Function* f = intrinsicFn(llvm::Intrinsic::nvvm_mma_m16n8k16_row_col_f32_f32, {});
+        llvm::Function* f = intrinsicFn(bf16 ? llvm::Intrinsic::nvvm_mma_m16n8k16_row_col_bf16
+                                             : llvm::Intrinsic::nvvm_mma_m16n8k16_row_col_f32_f32, {});
         llvm::Value* r = builder->CreateCall(f, ops, "mma");
         // element select: D is a 4-float struct; pick by (constant or runtime) index
         llvm::Value* d0 = builder->CreateExtractValue(r, 0);

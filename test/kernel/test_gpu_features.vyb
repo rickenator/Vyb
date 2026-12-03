@@ -58,10 +58,16 @@ probe(out<Int>, w<Int>, n<Int>) -> {
         c2<Float32> = mma_16816(r0, r2, r3, r4, s3, hp, r1, s4, y, x, 2)
         c3<Float32> = mma_16816(r0, r2, r3, r4, s3, hp, r1, s4, y, x, 3)
 
-        st_f32n(w + gid * 4, c0)
-        st_u32(w + n * 4 + gid * 4, f32_bits(c1))
+        # BF16 fragments use the same lane layout but carry different exponent bits.
+        bf0<Float32> = mma_16816_bf16(r0, r2, r3, r4, s3, v2, c0, c1, c2, c3, 0)
+        bf1<Float32> = mma_16816_bf16(r0, r2, r3, r4, s3, v2, c0, c1, c2, c3, 1)
+        bf2<Float32> = mma_16816_bf16(r0, r2, r3, r4, s3, v2, c0, c1, c2, c3, 2)
+        bf3<Float32> = mma_16816_bf16(r0, r2, r3, r4, s3, v2, c0, c1, c2, c3, 3)
+
+        st_f32n(w + gid * 4, bf0)
+        st_u32(w + n * 4 + gid * 4, f32_bits(bf1))
         st_f64(out + gid * 8, s5 + s6 + ld_shared_f64(4095))
-        st_f32n(w + 2 * n * 4 + gid * 4, c2)
-        st_f32n(w + 3 * n * 4 + gid * 4, c3)
+        st_f32n(w + 2 * n * 4 + gid * 4, bf2)
+        st_f32n(w + 3 * n * 4 + gid * 4, bf3)
     }
 }
