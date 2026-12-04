@@ -101,67 +101,65 @@ static size_t vyb_strq_budget(void) {
 void*  vyb_strq_ring[VYB_STRQ_CAP];
 size_t vyb_strq_head = 0;
 size_t vyb_strq_count = 0;
-/* Shadow membership set (open addressing, power-of-two capacity) so the hot
- * release path's identity check is O(1) instead of a 65k-entry scan — the
- * prefill issues ~646k releases per layer. Tombstones mark evicted slots so
- * probe chains survive deletion. */
-#define VYB_STRQ_SET_CAP (VYB_STRQ_CAP * 2)          // 131072, power of two
-#define VYB_STRQ_SET_TOMB ((void*)(uintptr_t)1)
+/* One lock protects the ring and its membership index across the pool
+ * and the string registry. Neither path acquires its own lock from here. */
+static pthread_mutex_t vyb_strq_lock = PTHREAD_MUTEX_INITIALIZER;
+#define VYB_STRQ_SET_CAP (VYB_STRQ_CAP * 2)
+#define VYB_STRQ_SET_MASK (VYB_STRQ_SET_CAP - 1)
 static void* vyb_strq_set[VYB_STRQ_SET_CAP];
+
 static inline size_t vyb_strq_set_slot(void* p) {
-    // The low bits of a malloc'd pointer are the allocator's; mix to spread.
     uintptr_t h = (uintptr_t)p >> 4;
-    h ^= h >> 17; h *= (uintptr_t)0x9E3779B97F4A7C15ULL; h ^= h >> 29;
-    return (size_t)h & (VYB_STRQ_SET_CAP - 1);
+    h ^= h >> 17;
+    h *= (uintptr_t)0x9E3779B97F4A7C15ULL;
+    h ^= h >> 29;
+    return (size_t)h & VYB_STRQ_SET_MASK;
 }
-static void vyb_strq_set_insert(void* p) {
+
+static size_t vyb_strq_find(void* p) {
     size_t k = vyb_strq_set_slot(p);
-    for (size_t j = 0; j < VYB_STRQ_SET_CAP; ++j) {
-        void* c = vyb_strq_set[k];
-        if (c == NULL || c == VYB_STRQ_SET_TOMB || c == p) { vyb_strq_set[k] = p; return; }
-        k = (k + 1) & (VYB_STRQ_SET_CAP - 1);
+    while (vyb_strq_set[k] != NULL && vyb_strq_set[k] != p) {
+        k = (k + 1) & VYB_STRQ_SET_MASK;
     }
+    return k;
 }
+
+// Close the hole in a linear probe cluster without accumulating tombstones.
 static void vyb_strq_set_remove(void* p) {
-    size_t k = vyb_strq_set_slot(p);
-    for (size_t j = 0; j < VYB_STRQ_SET_CAP; ++j) {
-        void* c = vyb_strq_set[k];
-        if (c == NULL) return;                       // end of probe chain: absent
-        if (c == p) { vyb_strq_set[k] = VYB_STRQ_SET_TOMB; return; }
-        k = (k + 1) & (VYB_STRQ_SET_CAP - 1);
+    size_t hole = vyb_strq_find(p);
+    if (vyb_strq_set[hole] == NULL) return;
+    size_t next = (hole + 1) & VYB_STRQ_SET_MASK;
+    while (vyb_strq_set[next] != NULL) {
+        size_t home = vyb_strq_set_slot(vyb_strq_set[next]);
+        size_t hole_distance = (hole - home) & VYB_STRQ_SET_MASK;
+        size_t next_distance = (next - home) & VYB_STRQ_SET_MASK;
+        if (hole_distance < next_distance) {
+            vyb_strq_set[hole] = vyb_strq_set[next];
+            hole = next;
+        }
+        next = (next + 1) & VYB_STRQ_SET_MASK;
     }
+    vyb_strq_set[hole] = NULL;
 }
-static inline int vyb_strq_holds(void* p) {
-    size_t k = vyb_strq_set_slot(p);
-    for (size_t j = 0; j < VYB_STRQ_SET_CAP; ++j) {
-        void* c = vyb_strq_set[k];
-        if (c == NULL) return 0;
-        if (c == p) return 1;
-        k = (k + 1) & (VYB_STRQ_SET_CAP - 1);
-    }
-    return 0;
+
+static int vyb_strq_holds(void* p) {
+    pthread_mutex_lock(&vyb_strq_lock);
+    int found = vyb_strq_set[vyb_strq_find(p)] != NULL;
+    pthread_mutex_unlock(&vyb_strq_lock);
+    return found;
 }
-// Caller holds vyb_str_reg_lock (retire) or g_vyb_pool_lock (free paths) —
-// the ring is touched under whichever lock the caller's path already holds;
-// the release-side scan takes the registry lock. Single-threaded correctness
-// per path; cross-lock races are the pre-existing shape of this ring.
+
 void vyb_strq_push(void* p) {
     if (!p) return;
-    size_t sz = VYB_STRQ_USABLE(p);
-    if (vyb_strq_count == VYB_STRQ_CAP) {
-        void* old = vyb_strq_ring[vyb_strq_head];
-        if (getenv("VYB_STR_TRACE")) fprintf(stderr, "FREE-EVICT %p\n", old);
-        vyb_strq_bytes -= VYB_STRQ_USABLE(old);
-        vyb_strq_set_remove(old);
-        free(old);
-        vyb_strq_ring[vyb_strq_head] = p;
-        vyb_strq_head = (vyb_strq_head + 1) % VYB_STRQ_CAP;
-        vyb_strq_bytes += sz;
-        vyb_strq_set_insert(p);
+    pthread_mutex_lock(&vyb_strq_lock);
+    if (vyb_strq_set[vyb_strq_find(p)] != NULL) {
+        if (getenv("VYB_STR_TRACE")) fprintf(stderr, "QUAR-ABSORB %p\n", p);
+        pthread_mutex_unlock(&vyb_strq_lock);
         return;
     }
-    // Byte-budget eviction: drop the oldest entries until the new buffer fits.
-    while (vyb_strq_count > 0 && vyb_strq_bytes + sz > vyb_strq_budget()) {
+    size_t sz = VYB_STRQ_USABLE(p);
+    while (vyb_strq_count > 0 &&
+           (vyb_strq_count == VYB_STRQ_CAP || vyb_strq_bytes + sz > vyb_strq_budget())) {
         void* old = vyb_strq_ring[vyb_strq_head];
         if (getenv("VYB_STR_TRACE")) fprintf(stderr, "FREE-EVICT %p\n", old);
         vyb_strq_bytes -= VYB_STRQ_USABLE(old);
@@ -173,9 +171,10 @@ void vyb_strq_push(void* p) {
     }
     size_t idx = (vyb_strq_head + vyb_strq_count) % VYB_STRQ_CAP;
     vyb_strq_ring[idx] = p;
+    vyb_strq_set[vyb_strq_find(p)] = p;
     vyb_strq_count++;
     vyb_strq_bytes += sz;
-    vyb_strq_set_insert(p);
+    pthread_mutex_unlock(&vyb_strq_lock);
 }
 
 // ============================================================================
@@ -433,22 +432,8 @@ VYB_WEAK void __vyb_pool_free(void* p) {
         // Not born here (registry string, FFI buffer, libc block): libc free,
         // which is what the pre-pool codegen did with every pointer anyway.
         pthread_mutex_unlock(&g_vyb_pool_lock);
-    /* Absorb a quarantined pointer: a registered string that a raw free site
-     * (the error slot, a discarded result) frees directly would otherwise be
-     * freed twice — once here, once when the quarantine evicts it. The
-     * quarantine holds retired registry strings mapped; freeing one here and
-     * again at eviction is the tcache double free. */
-    for (size_t qi = 0; qi < vyb_strq_count; ++qi) {
-        size_t idx = (vyb_strq_head + qi) % VYB_STRQ_CAP;
-        if (vyb_strq_ring[idx] == p) {
-            if (getenv("VYB_STR_TRACE")) fprintf(stderr, "QUAR-ABSORB %p\n", p);
-            return;
-        }
-    }
-        /* A foreign block freed twice (the latent codegen double-free paths)
-         * would abort in libc. Hold it mapped in the quarantine instead: the
-         * second foreign free hits the absorb scan above and returns; the
-         * eviction frees it exactly once. */
+        // The quarantine checks membership under the same lock as insertion.
+        // A duplicate free cannot claim another ring slot.
         if (getenv("VYB_STR_TRACE")) fprintf(stderr, "FREE-F %p ra=%p\n", p, __builtin_return_address(0));
         vyb_strq_push(p);
         return;
