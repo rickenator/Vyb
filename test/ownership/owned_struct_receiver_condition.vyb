@@ -1,0 +1,20 @@
+// @test: owned struct temporaries in short-circuit loop conditions
+// @category: ownership
+
+struct ReceiverRow { label<String>, values<Vec<Int>> }
+
+main()<Int> -> {
+    rows<Vec<ReceiverRow>> = Vec()
+    values<Vec<Int>> = Vec()
+    values.push(42)
+    rows.push(ReceiverRow { label = "first", values = values })
+    rows.push(ReceiverRow { label = "second", values = values })
+    i<Int> = 0
+    while (i < rows.len() && rows.get(i).label != "missing") {
+        i = i + 1
+    }
+    if (i != 2) { return 1 }
+    if (i < 2 && rows.get(i).values.len() == 1) { return 2 }
+    if (i != 2 || rows.get(0).values.len() != 1) { return 3 }
+    return 0
+}

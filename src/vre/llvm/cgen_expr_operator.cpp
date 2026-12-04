@@ -154,14 +154,19 @@ void LLVMCodegen::visit(vyb::ast::BinaryExpression *node) {
         builder->CreateCondBr(left, isAnd ? rightBlock : mergeBlock, isAnd ? mergeBlock : rightBlock);
 
         builder->SetInsertPoint(rightBlock);
+        // Only the boolean travels to the merge. Reclaim right-side
+        // temporaries before leaving the branch where they were created.
+        enterScope();
         node->right->accept(*this);
         llvm::Value* right = m_currentLLVMValue;
         if (!right || !right->getType()->isIntegerTy(1)) {
             logError(node->right->loc, "Logical operands must be Bool.");
+            exitScope();
             m_currentLLVMValue = nullptr;
             return;
         }
-        llvm::BasicBlock* rightEnd = builder->GetInsertBlock(); // Nested expressions can end in a new block.
+        exitScope();
+        llvm::BasicBlock* rightEnd = builder->GetInsertBlock();
         builder->CreateBr(mergeBlock);
 
         builder->SetInsertPoint(mergeBlock);

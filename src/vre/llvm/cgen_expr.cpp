@@ -3009,13 +3009,16 @@ void LLVMCodegen::visit(ast::LogicalExpression* node) {
         builder->CreateCondBr(leftValue, endBB, rightBB);
     }
 
-    // Right operand block
+    // Keep temporaries produced by the right operand on the path
+    // where it runs. Only the resulting boolean crosses the merge.
     builder->SetInsertPoint(rightBB);
+    enterScope();
     node->right->accept(*this);
     llvm::Value* rightValue = m_currentLLVMValue;
 
     if (!rightValue) {
         logError(node->right->loc, "Invalid right operand in logical expression");
+        exitScope();
         m_currentLLVMValue = nullptr;
         return;
     }
@@ -3034,6 +3037,7 @@ void LLVMCodegen::visit(ast::LogicalExpression* node) {
         }
     }
 
+    exitScope();
     builder->CreateBr(endBB);
     rightBB = builder->GetInsertBlock();
 

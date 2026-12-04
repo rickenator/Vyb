@@ -1177,10 +1177,14 @@ void LLVMCodegen::visit(vyb::ast::WhileStatement* node) {
 
     // Populate header: condition check
     builder->SetInsertPoint(loopHeaderBB);
+    // Condition temporaries must be reclaimed on every iteration,
+    // before either successor of the condition starts.
+    enterScope();
     node->test->accept(*this); // Evaluate condition
     llvm::Value* condVal = m_currentLLVMValue;
     if (!condVal) {
         logError(node->test->loc, "While loop condition is null.");
+        exitScope();
         // Treat as false and branch to exit to avoid crashing
         builder->CreateBr(loopExitBB);
     } else {
@@ -1195,6 +1199,7 @@ void LLVMCodegen::visit(vyb::ast::WhileStatement* node) {
                 condVal = llvm::ConstantInt::get(int1Type, 0);
             }
         }
+        exitScope();
         builder->CreateCondBr(condVal, loopBodyBB, loopExitBB);
     }
 

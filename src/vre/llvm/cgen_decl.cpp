@@ -1317,9 +1317,7 @@ void LLVMCodegen::visit(vyb::ast::FunctionDeclaration* node) {
         // Verify the generated function
         if (llvm::verifyFunction(*func, &llvm::errs())) {
             logError(node->loc, "LLVM function verification failed for '" + node->id->name + "'. Errors printed to stderr.");
-            // func->print(llvm::errs()); // Print the malformed function
-            // Consider erasing the function: func->eraseFromParent();
-            // For now, let it be, so errors are visible.
+            flagHardCodegenError();
         }
 
         // Phase 6.4: DEBUG - Check if function still exists after verification
