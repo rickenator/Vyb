@@ -1,0 +1,14 @@
+// @test: wrong direct call arity prevents code emission
+// @category: parser
+// @expect: fail
+// @expect-error: Function mark expects 2 argument(s), got 1.
+
+mark(item<Int>, tag<Int>) -> {
+    println(item + tag)
+}
+
+main()<Int> -> {
+    mark(5)
+    println("this must not run")
+    return 0
+}

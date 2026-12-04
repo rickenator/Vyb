@@ -6134,11 +6134,15 @@ void LLVMCodegen::visit(vyb::ast::CallExpression *node) {
             logError(node->loc, "Variadic function " + calleeName + " requires at least " +
                      std::to_string(fixedParamCount) + " argument(s), got " +
                      std::to_string(node->arguments.size()) + ".");
+            flagHardCodegenError();
             m_currentLLVMValue = nullptr;
             return;
         }
     } else if (fixedParamCount != node->arguments.size()) {
-        logError(node->loc, "Incorrect number of arguments passed to function " + calleeName);
+        logError(node->loc, "Function " + calleeName + " expects " +
+                 std::to_string(fixedParamCount) + " argument(s), got " +
+                 std::to_string(node->arguments.size()) + ".");
+        flagHardCodegenError();
         m_currentLLVMValue = nullptr;
         return;
     }
