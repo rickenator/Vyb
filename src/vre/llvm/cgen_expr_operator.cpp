@@ -6,6 +6,7 @@
 // include/vyb/vre/semantic_internal.hpp as `inline`, never duplicated.
 
 #include "vyb/vre/llvm/codegen.hpp"
+#include "vyb/vre/llvm/cgen_internal.hpp"
 #include "vyb/parser/ast.hpp"
 #include "vyb/vre/thread_boundary.hpp"
 #include "vyb/parser/token.hpp" // For TokenType in BinaryExpression
@@ -219,6 +220,13 @@ void LLVMCodegen::visit(vyb::ast::BinaryExpression *node) {
     }
 
     bool isFloatOp = L->getType()->isFloatingPointTy() || R->getType()->isFloatingPointTy();
+    // LLVM integers have no signedness. Recover it from the operand types.
+    auto hasUnsignedType = [](const ast::TypeNode* type) {
+        auto name = dynamic_cast<const ast::TypeName*>(type);
+        return name && name->identifier && isUnsignedIntName(name->identifier->name);
+    };
+    const bool unsignedOrder = hasUnsignedType(leftTypeNode) && hasUnsignedType(rightTypeNode);
+
 
     if (L->getType()->isFloatingPointTy() && R->getType()->isIntegerTy()) {
         R = builder->CreateSIToFP(R, L->getType(), "sitofptmp");
@@ -603,7 +611,8 @@ void LLVMCodegen::visit(vyb::ast::BinaryExpression *node) {
                 break;
             }
             if (isFloatOp) m_currentLLVMValue = builder->CreateFCmpOLT(L, R, "fcmpltmp");
-            else m_currentLLVMValue = builder->CreateICmpSLT(L, R, "icmpslttmp");
+            else m_currentLLVMValue = builder->CreateICmp(
+                unsignedOrder ? llvm::CmpInst::ICMP_ULT : llvm::CmpInst::ICMP_SLT, L, R);
             break;
         case vyb::TokenType::LTEQ: // Reverted to vyb::TokenType::LTEQ:
             // Check for String comparison first
@@ -612,7 +621,8 @@ void LLVMCodegen::visit(vyb::ast::BinaryExpression *node) {
                 break;
             }
             if (isFloatOp) m_currentLLVMValue = builder->CreateFCmpOLE(L, R, "fcmpletmp");
-            else m_currentLLVMValue = builder->CreateICmpSLE(L, R, "icmpsletmp");
+            else m_currentLLVMValue = builder->CreateICmp(
+                unsignedOrder ? llvm::CmpInst::ICMP_ULE : llvm::CmpInst::ICMP_SLE, L, R);
             break;
         case vyb::TokenType::GT: // Reverted to vyb::TokenType::GT
             // Check for String comparison first
@@ -621,7 +631,8 @@ void LLVMCodegen::visit(vyb::ast::BinaryExpression *node) {
                 break;
             }
             if (isFloatOp) m_currentLLVMValue = builder->CreateFCmpOGT(L, R, "fcmpgtmp");
-            else m_currentLLVMValue = builder->CreateICmpSGT(L, R, "icmpsgttmp");
+            else m_currentLLVMValue = builder->CreateICmp(
+                unsignedOrder ? llvm::CmpInst::ICMP_UGT : llvm::CmpInst::ICMP_SGT, L, R);
             break;
         case vyb::TokenType::GTEQ: // Reverted to vyb::TokenType::GTEQ:
             // Check for String comparison first
@@ -630,7 +641,8 @@ void LLVMCodegen::visit(vyb::ast::BinaryExpression *node) {
                 break;
             }
             if (isFloatOp) m_currentLLVMValue = builder->CreateFCmpOGE(L, R, "fcmpgetmp");
-            else m_currentLLVMValue = builder->CreateICmpSGE(L, R, "icmpsgetmp");
+            else m_currentLLVMValue = builder->CreateICmp(
+                unsignedOrder ? llvm::CmpInst::ICMP_UGE : llvm::CmpInst::ICMP_SGE, L, R);
             break;
         // Bitwise operators (integer operands only)
         case vyb::TokenType::AMPERSAND:

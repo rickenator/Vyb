@@ -1,0 +1,25 @@
+// @test: Compare unsigned values across the signed boundary
+// @description: Ordered comparisons use the declared unsigned integer type.
+// @category: expressions, types
+// @expect: pass
+// @expect-return: 0
+
+ordered32(high<UInt32>, low<UInt32>)<Bool> -> {
+    return high > low && high >= low && low < high && low <= high &&
+        !(low > high) && !(low >= high) && !(high < low) && !(high <= low)
+}
+
+main()<Int> -> {
+    if (!ordered32(2147483648u as UInt32, 2147483647u as UInt32)) { return 1 }
+    high8<UInt8> = 255u
+    low8<UInt8> = 1u
+    high16<UInt16> = 65535u
+    low16<UInt16> = 1u
+    high64<UInt64> = 18446744073709551615u
+    low64<UInt64> = 0u
+    if (!(high8 > low8 && low16 < high16 && high64 >= low64 && low64 <= high64)) { return 2 }
+    below<Int32> = -1
+    above<Int32> = 1
+    if (!(below < above && above >= below)) { return 3 }
+    return 0
+}

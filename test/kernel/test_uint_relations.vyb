@@ -1,0 +1,13 @@
+// @test: Kernel-mode unsigned comparison
+// @description: A comparison of two loaded UInt32 values uses an unsigned predicate.
+// @category: kernel, cuda, types
+// @expect: pass
+// @vyb-args: --kernel --gpu sm_80
+
+compare_u32(p<Int>) -> {
+    a<UInt32> = ld_u32(p)
+    b<UInt32> = ld_u32(p + 4)
+    result<UInt32> = 0u
+    if (a > b) { result = 1u }
+    st_u32(p + 8, result)
+}
