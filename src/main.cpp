@@ -1425,6 +1425,27 @@ int compile_vyb_kernel(const std::string& source, const std::string& fileName, i
     llvm::InitializeAllAsmPrinters();
 
     try {
+        std::string triple = "nvptx64-nvidia-cuda";
+        std::string error;
+        auto target = llvm::TargetRegistry::lookupTarget(triple, error);
+        if (!target) {
+            throw std::runtime_error("NVPTX target not available (not linked into vyb): " + error);
+        }
+
+        // GPU arch: `--gpu sm_90` (CLI flag), else $VYB_KERNEL_GPU, else sm_86 (RTX 3090,
+        // the P0 feasibility-probe target). Used for both NVPTX lowering and the
+        // ptxas assembly check.
+        std::string gpu = "sm_86";
+        if (!vyb::g_kernel_gpu.empty()) { gpu = vyb::g_kernel_gpu; }
+        else if (const char* g = getenv("VYB_KERNEL_GPU")) { if (*g) gpu = g; }
+
+        std::unique_ptr<llvm::MCSubtargetInfo> gpuInfo(target->createMCSubtargetInfo(triple, "", ""));
+        if (!gpuInfo || !gpuInfo->isCPUStringValid(gpu)) {
+            throw std::runtime_error("GPU architecture '" + gpu +
+                "' is unsupported by this build's LLVM NVPTX backend. Use a supported --gpu target, "
+                "or assemble portable PTX for the device with ptxas.");
+        }
+
         vyb::Driver driver;
 
         std::cout << "Parsing source and resolving imports..." << std::endl;
@@ -1544,20 +1565,6 @@ int compile_vyb_kernel(const std::string& source, const std::string& fileName, i
         std::cout << "Module verified successfully" << std::endl;
 
         // Build the in-process NVPTX target machine and emit PTX.
-        std::string triple = "nvptx64-nvidia-cuda";
-        std::string error;
-        auto target = llvm::TargetRegistry::lookupTarget(triple, error);
-        if (!target) {
-            throw std::runtime_error("NVPTX target not available (not linked into vyb): " + error);
-        }
-
-        // GPU arch: `--gpu sm_90` (CLI flag), else $VYB_KERNEL_GPU, else sm_86 (RTX 3090,
-        // the P0 feasibility-probe target). Used for both NVPTX lowering and the
-        // ptxas assembly check.
-        std::string gpu = "sm_86";
-        if (!vyb::g_kernel_gpu.empty()) { gpu = vyb::g_kernel_gpu; }
-        else if (const char* g = getenv("VYB_KERNEL_GPU")) { if (*g) gpu = g; }
-
         auto CPU = gpu;
         auto features = "";
         llvm::TargetOptions opt;
