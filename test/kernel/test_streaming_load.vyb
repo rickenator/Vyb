@@ -1,0 +1,7 @@
+// @test: evict-first global word load
+// @category: kernel
+// @vyb-args: --kernel
+streaming_load(out<Int>, source<Int>) -> {
+    offset<Int> = tid_x() * 4
+    st_u32(out + offset, ld_stream_u32(source + offset))
+}

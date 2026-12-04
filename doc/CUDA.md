@@ -120,6 +120,7 @@ against a CUDA C reference:
 ```
 # f32 / packed loads and stores (global, shared; vector forms are single v2/v4 instructions)
 ld_f32n st_f32n ld_u32 st_u32 ld_v2_u32 ld_v4_u32 ld_v4_f32
+ld_stream_u32                              # evict-first global load for aligned streaming data
 ld_shared_f32 st_shared_f32 ld_shared_u32 st_shared_u32 ld_shared_u16 st_shared_u16
 ld_shared_v2_u32 ld_shared_v4_u32 st_shared_v4_u32
 ldg_u32 ldg_v2_u32 ldg_v4_u32 ldg_v4_f32     # guaranteed single ld.global.nc(.v2/.v4)

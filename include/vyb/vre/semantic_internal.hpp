@@ -173,7 +173,7 @@ inline const char* kernelIntrinsicReturnType(const std::string& name) {
     if (name == "f64_bits") return "Int";
     if (name == "fma_f64" || name == "f64_from_bits" || name == "shfl_xor_f64" || name == "shfl_down_f64" ||
         name == "shfl_up_f64" || name == "shfl_idx_f64") return "Float";
-    if (name == "funnel_shr_u32") return "UInt32";
+    if (name == "funnel_shr_u32" || name == "ld_stream_u32") return "UInt32";
     if (name == "f32_bits" || name == "h2_pack" || name == "h_bits" ||
         name == "shfl_xor_u32" || name == "shfl_down_u32" || name == "shfl_up_u32" ||
         name == "shfl_idx_u32" || name == "ld_shared_u32" || name == "ld_shared_u16" ||

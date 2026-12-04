@@ -586,6 +586,20 @@ bool LLVMCodegen::emitKernelIntrinsic(vyb::ast::CallExpression* node) {
         m_currentLLVMValue = builder->CreateAlignedLoad(t, gptr(a), llvm::Align(4), "gld32");
         return true;
     }
+    if (name == "ld_stream_u32") {
+        llvm::Value* address = node->arguments.size() == 1 ? argv(0) : nullptr;
+        if (!address || !address->getType()->isIntegerTy()) {
+            logError(node->loc, "ld_stream_u32 expects one integer global-memory address");
+            flagHardCodegenError();
+            m_currentLLVMValue = nullptr;
+            return true;
+        }
+        address = builder->CreateZExtOrTrunc(address, int64Type);
+        auto* signature = llvm::FunctionType::get(int32Type, {int64Type}, false);
+        auto* load = llvm::InlineAsm::get(signature, "ld.global.cs.u32 $0, [$1];", "=r,l,~{memory}", true);
+        m_currentLLVMValue = builder->CreateCall(signature, load, {address}, "gld.stream");
+        return true;
+    }
     if (name == "st_f32n" || name == "st_u32") {
         llvm::Type* t = (name == "st_u32") ? int32Type : f32Ty;
         llvm::Value* a = argv(0);
