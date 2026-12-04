@@ -491,6 +491,21 @@ bool LLVMCodegen::emitKernelIntrinsic(vyb::ast::CallExpression* node) {
         m_currentLLVMValue = nullptr;
         return true;
     }
+    if (name == "prefetch_l2") {
+        llvm::Value* address = node->arguments.size() == 1 ? argv(0) : nullptr;
+        if (!address || !address->getType()->isIntegerTy()) {
+            logError(node->loc, "prefetch_l2 expects one integer global-memory address");
+            flagHardCodegenError();
+            m_currentLLVMValue = nullptr;
+            return true;
+        }
+        address = builder->CreateZExtOrTrunc(address, int64Type);
+        auto* signature = llvm::FunctionType::get(llvm::Type::getVoidTy(*context), {int64Type}, false);
+        auto* hint = llvm::InlineAsm::get(signature, "prefetch.global.L2 [$0];", "l", true);
+        builder->CreateCall(signature, hint, {address});
+        m_currentLLVMValue = nullptr;
+        return true;
+    }
     // Async global->shared copies (sm_80 cp.async.cg, L2-only, 16 bytes):
     // cp_async_16(shared_byte_off, global_addr) both 16-byte aligned; cp_async_commit() closes the current group;
     // cp_async_wait(n) (n an integer literal) waits until at most n groups are pending. A kernel_barrier() is still

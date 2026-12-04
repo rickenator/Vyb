@@ -1,0 +1,7 @@
+// @test: prefetch_l2 lowers to a retained PTX cache hint for global memory.
+prefetch_weights(p<Int>) -> {
+    source<Int> = ld_i64(p)
+    bytes<Int> = ld_i64(p + 8)
+    offset<Int> = (blk_x() * dim_x() + tid_x()) * 128
+    if (offset < bytes) { prefetch_l2(source + offset) }
+}

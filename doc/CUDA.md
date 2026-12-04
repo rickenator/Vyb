@@ -135,6 +135,7 @@ dp4a_s32 dp4a_us32 dp4a_sgn_s32 pack_s8x4 sat_s8 rni_f32 bytemask4 vsub4 (emulat
 # tensor cores and async copies (sm_80+)
 mma_16816 (f16 -> f32)  mma_16816_s8 mma_16832_s8 (s8 -> s32)
 cp_async_16 cp_async_commit cp_async_wait
+prefetch_l2
 ```
 
 A `Void` helper called from device code gets a device-function twin, so a helper that calls
