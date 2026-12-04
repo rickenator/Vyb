@@ -429,6 +429,19 @@ bool LLVMCodegen::emitKernelIntrinsic(vyb::ast::CallExpression* node) {
         m_currentLLVMValue = builder->CreateFPExt(h, f32Ty, "h.unpack");
         return true;
     }
+    // PTX wrap selects a 32-bit window with a shift modulo 32.
+    // NVPTX expands llvm.fshr into multiple instructions in LLVM 18.
+    if (name == "funnel_shr_u32") {
+        llvm::Value* low = argAs(0, int32Type);
+        llvm::Value* high = argAs(1, int32Type);
+        llvm::Value* shift = argAs(2, int32Type);
+        if (!low || !high || !shift) { m_currentLLVMValue = nullptr; return true; }
+        auto* signature = llvm::FunctionType::get(int32Type, {int32Type, int32Type, int32Type}, false);
+        auto* instruction = llvm::InlineAsm::get(
+            signature, "shf.r.wrap.b32 $0, $1, $2, $3;", "=r,r,r,r", false);
+        m_currentLLVMValue = builder->CreateCall(instruction, {low, high, shift}, "funnel.shr");
+        return true;
+    }
     // Warp shuffles (full-warp mask): shfl_{xor,down,up,idx}_{f32,u32}(v, lane_arg) and
     // shfl_{xor,down,up,idx}_{f64,i64}(v, lane_arg) (two 32-bit shuffles of the halves).
     if (name.rfind("shfl_", 0) == 0) {

@@ -1,0 +1,8 @@
+// @test: packed word funnel shift
+// @category: kernel
+// @vyb-args: --kernel
+packed_window(out<Int>, source<Int>, shift<UInt32>) -> {
+    low<UInt32> = ld_u32(source)
+    high<UInt32> = ld_u32(source + 4)
+    st_u32(out, funnel_shr_u32(low, high, shift))
+}

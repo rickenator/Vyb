@@ -339,3 +339,8 @@ Any crypto/ledger integration stays host-side.
 | `fixtures/cuda/launch_fill.vyb` | Host driver-API launcher (reads `fill_kernel.ptx`, expects 42) |
 | `fixtures/cuda/*.ptx` | Emitted PTX artifacts |
 | `fixtures/cuda/*.vyb.ll` | Generated LLVM IR |
+
+
+`funnel_shr_u32(low, high, shift)` extracts a 32-bit window from
+two words held in registers. The low word comes first and the
+shift is taken modulo 32. A zero shift returns the low word.
