@@ -1,0 +1,44 @@
+// @test: Owned by-value struct results survive forwarding and reassignment
+// @category: ownership, structs, vectors
+// @expect: pass
+// @expect-output: ok
+// @expect-return: 0
+// @env: VYB_STDLIB=stdlib
+
+struct TokenBatch {
+    ids<Vec<Int>>
+}
+
+struct Holder {
+    result<TokenBatch>
+}
+
+make_result(id<Int>)<TokenBatch> -> {
+    ids<Vec<Int>> = Vec()
+    ids.push(id)
+    return TokenBatch { ids = ids }
+}
+
+forward_result(id<Int>)<TokenBatch> -> {
+    result<TokenBatch> = make_result(id)
+    return result
+}
+
+read_member(holder<their<Holder> const>)<TokenBatch> -> {
+    return holder.result
+}
+
+main()<Int> -> {
+    result<TokenBatch> = make_result(1)
+    if (result.ids.get(0) != 1) { return 1 }
+    result = forward_result(2)
+    if (result.ids.get(0) != 2) { return 2 }
+    holder<Holder> = Holder { result = result }
+    copied<TokenBatch> = read_member(borrow(holder))
+    copied.ids.push(3)
+    holder.result = make_result(4)
+    if (copied.ids.len() != 2 || copied.ids.get(0) != 2 || copied.ids.get(1) != 3) { return 3 }
+    if (holder.result.ids.get(0) != 4 || result.ids.get(0) != 2) { return 4 }
+    println("ok")
+    return 0
+}

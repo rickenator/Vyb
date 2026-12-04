@@ -776,7 +776,7 @@ void LLVMCodegen::visit(vyb::ast::ReturnStatement *node) {
                     // arms. For a Vec-returning branch we deep-copy the selected
                     // value into an independent buffer and let the ordinary scope
                     // cleanup free every local binding instead.
-                    bool branchVecCopied = false;
+                    bool returnValueCopied = false;
                     ast::Expression* retExpr = node->argument.get();
                     bool branchReturn = retExpr &&
                         (dynamic_cast<ast::SelectExpression*>(retExpr) != nullptr ||
@@ -791,9 +791,9 @@ void LLVMCodegen::visit(vyb::ast::ReturnStatement *node) {
                     // independent owner, exactly as the select/match case below does; the
                     // transfer-name scan is skipped for the same reason (the base binding
                     // is cleaned up normally).
-                    bool memberVecReturn = retExpr &&
+                    bool memberReturn = retExpr &&
                         dynamic_cast<ast::MemberExpression*>(retExpr) != nullptr;
-                    if ((branchReturn || memberVecReturn) && returnValue &&
+                    if ((branchReturn || memberReturn) && returnValue &&
                         isVecStructType(returnValue->getType()) &&
                         currentFunctionAST && currentFunctionAST->returnTypeNode) {
                         const vyb::ast::TypeNode* elemNode = nullptr;
@@ -808,9 +808,37 @@ void LLVMCodegen::visit(vyb::ast::ReturnStatement *node) {
                             if (llvm::Type* elemLLVM = codegenType(const_cast<ast::TypeNode*>(elemNode))) {
                                 auto* vecTy = llvm::cast<llvm::StructType>(returnValue->getType());
                                 returnValue = generateVecDeepCopy(returnValue, elemLLVM, vecTy, elemNode);
-                                branchVecCopied = true;
+                                returnValueCopied = true;
                                 VYB_CDBG << "DEBUG: Branch (select/match) Vec return deep-copied for safe cleanup" << std::endl;
                             }
+                        }
+                    }
+                    // A by-value struct result transfers its owned fields. A
+                    // field read or a branch selecting local storage cannot
+                    // transfer the source binding, so return an independent copy.
+                    const ast::TypeNode* returnAst = currentFunctionAST
+                        ? currentFunctionAST->returnTypeNode.get() : nullptr;
+                    auto* resultStructType = returnValue
+                        ? llvm::dyn_cast<llvm::StructType>(returnValue->getType()) : nullptr;
+                    if (resultStructType &&
+                        isKnownStructTypeNode(returnAst) && structTypeHasOwnedFields(returnAst)) {
+                        bool borrowedStruct = branchReturn || memberReturn;
+                        if (auto* ident = dynamic_cast<ast::Identifier*>(retExpr)) {
+                            const ScopeVariable* binding = nullptr;
+                            for (auto scope = scopeStack.rbegin(); scope != scopeStack.rend() && !binding; ++scope) {
+                                for (const auto& variable : *scope) {
+                                    if (variable.name == ident->name) {
+                                        binding = &variable;
+                                        break;
+                                    }
+                                }
+                            }
+                            borrowedStruct = !binding || !binding->needsCleanup ||
+                                !scopeVarIsOwnedStruct(*binding);
+                        }
+                        if (borrowedStruct) {
+                            returnValue = generateStructDeepCopy(returnValue, returnAst, resultStructType);
+                            returnValueCopied = true;
                         }
                     }
                     // If returning an owning variable, skip its local cleanup because
@@ -819,7 +847,7 @@ void LLVMCodegen::visit(vyb::ast::ReturnStatement *node) {
                     // run after exitToFunctionBaseline() re-created the scope stack.
                     struct SavedFlag { llvm::Value* alloca; bool nc, iw, io; };
                     std::vector<SavedFlag> savedFlags;
-                    if (node->argument && !branchVecCopied) {
+                    if (node->argument && !returnValueCopied) {
                         std::set<std::string> transferNames;
                         collectReturnTransferNames(node->argument.get(), transferNames);
                         // Suppression must be scoped to THIS return path. A
