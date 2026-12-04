@@ -961,6 +961,11 @@ VYB_WEAK long __vyb_pread_into(long fd, long off, long dst, long n) {
     return (long)got;
 }
 
+// AOT executables resolve the same public spelling as the JIT.
+VYB_WEAK long vyb_pread_into(long fd, long off, long dst, long n) {
+    return __vyb_pread_into(fd, off, dst, n);
+}
+
 VYB_WEAK void vyb_alloc_dump(void) {
     if (g_vyb_alloc_on != 1) return;
     fprintf(stdout, "ALLOC_SITES (site=source line, count, bytes)\n");
