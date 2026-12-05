@@ -1223,7 +1223,8 @@ static void configure_call_frames(int optLevel) {
 }
 
 int compile_vyb_to_object(const std::string& source, const std::string& fileName,
-                          const std::string& outputFile, int optLevel = 2) {
+                          const std::string& outputFile, int optLevel = 2,
+                          bool executableBuild = false) {
     configure_call_frames(optLevel);
     std::cout << "Compiling " << fileName << " to object file..." << std::endl;
 
@@ -1276,6 +1277,22 @@ int compile_vyb_to_object(const std::string& source, const std::string& fileName
         // Ensure the standalone executable returns a well-defined (0) exit status
         // regardless of the Vyb `main` return shape.
         finalizeStandaloneExecutable(module, codegen.isMainReturnLitRaw());
+
+#ifdef __linux__
+        if (executableBuild) {
+            // Vyb module names such as open and close are not overrides of
+            // libc. Keep the definitions linkable within the executable
+            // without letting ELF shared libraries resolve calls to them.
+            auto hideDefinition = [](llvm::GlobalValue& symbol) {
+                if (!symbol.isDeclaration() && !symbol.hasLocalLinkage() &&
+                    !symbol.getName().starts_with("llvm.") && symbol.getName() != "main") {
+                    symbol.setVisibility(llvm::GlobalValue::HiddenVisibility);
+                }
+            };
+            for (auto& function : module->functions()) hideDefinition(function);
+            for (auto& global : module->globals()) hideDefinition(global);
+        }
+#endif
 
         // Verify the module
         std::cout << "Verifying module..." << std::endl;
@@ -2396,7 +2413,7 @@ int run_build_command(int argc, char** argv, const std::string& exeArg) {
         std::cout << "\n== bin '" << bin.name << "' ==\n";
         fs::path obj = targetDir / (bin.name + ".o");
         std::string source = read_source_file(src.string());
-        int r = compile_vyb_to_object(source, src.string(), obj.string(), opt);
+        int r = compile_vyb_to_object(source, src.string(), obj.string(), opt, true);
         if (r != 0) {
             ++failures;
             continue;
@@ -5753,7 +5770,7 @@ int main(int argc, char* argv[]) {
                 // Step 1: Compile to object file
                 std::string objFile = executableName + ".o";
                 std::cout << "Step 1: Compiling to object file..." << std::endl;
-                int compileResult = compile_vyb_to_object(source, filename, objFile, optimization_level);
+                int compileResult = compile_vyb_to_object(source, filename, objFile, optimization_level, true);
                 if (compileResult != 0) {
                     std::cerr << "Compilation failed" << std::endl;
                     return compileResult;
