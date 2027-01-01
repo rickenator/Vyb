@@ -93,6 +93,46 @@ native_aspect() {
     return 0
 }
 
+# #519: a standalone executable that defines a bare Vyb `mkdir` (the stdlib
+# fs::mkdir) must not interpose on the runtime's own directory creation. The
+# runtime reaches the kernel through a raw syscall (vyb_raw_mkdir), so the
+# program creates the directory, exits 0, and the directory exists. Before the
+# fix the runtime's libc mkdir() bound to the Vyb wrapper and recursed until
+# SIGSEGV (exit 139).
+aot_mkdir_no_interpose() {
+    local work rc
+    work=$(mktemp -d)
+    cat > "$work/mkdir.vyb" <<'VYB'
+import fs::{mkdir}
+main()<Int> -> {
+    match (mkdir("child")) { ok -> { println("true"); return 0 } ? -> { return 1 } }
+}
+VYB
+    echo "Testing (aot/mkdir-interpose): #519"
+    if ! VYB_STDLIB="$PWD/stdlib" build/vyb "$work/mkdir.vyb" --build "$work/repro" -O2 > /dev/null 2>&1; then
+        echo "✗ Build failed: #519 mkdir interpose"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+        JENTRIES+=("\"aot_mkdir_no_interpose\": {\"pass\":false, \"note\":\"build failed\"}")
+        rm -rf "$work"
+        return 1
+    fi
+    (cd "$work" && ulimit -c 0 && ./repro > /dev/null 2>&1)
+    rc=$?
+    if [ "$rc" -eq 0 ] && [ -d "$work/child" ]; then
+        echo "✓ Pass: aot_mkdir_no_interpose (exit $rc, directory created)"
+        TESTS_PASSED=$((TESTS_PASSED + 1))
+        JENTRIES+=("\"aot_mkdir_no_interpose\": {\"pass\":true}")
+        rm -rf "$work"
+        return 0
+    else
+        echo "✗ Fail: aot_mkdir_no_interpose (expected exit 0 and child/ to exist, got exit $rc, dir_exists=$([ -d "$work/child" ] && echo yes || echo no))"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+        JENTRIES+=("\"aot_mkdir_no_interpose\": {\"pass\":false, \"exit\":$rc}")
+        rm -rf "$work"
+        return 1
+    fi
+}
+
 echo "Running compilation tests..."
 echo
 
@@ -118,6 +158,10 @@ native_aspect test/aspect/test_bind_primitive_target.vyb
 native_aspect test/aspect/test_method_call.vyb
 native_aspect test/aspect/test_trait_impl.vyb
 native_aspect test/aspect/test_receiver_bare_self_basic.vyb
+
+echo "Running AOT symbol-interposition regressions..."
+echo
+aot_mkdir_no_interpose
 
 echo
 echo "=========================================="
