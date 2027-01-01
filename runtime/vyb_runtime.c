@@ -182,13 +182,14 @@ void vyb_strq_push(void* p) {
 // RAW-IO HELPERS (avoid libc symbol interposition)
 // ============================================================================
 // Vyb free functions are exported under their bare LLVM symbol name, so a
-// stdlib function such as `open`/`close` collides with the same-named POSIX
-// C-library symbol when the runtime C is co-linked into a standalone
-// executable: the runtime's call to `open()` then binds to the Vyb function
-// and recurses forever. Route every libc file primitive through raw syscalls
-// (Linux) so the runtime never references the colliding `open`/`close`/`read`/
-// `write` symbols directly. On non-Linux platforms we fall back to the libc
-// calls, which still works where the collision does not occur.
+// stdlib function such as `open`/`close`/`mkdir` collides with the same-named
+// POSIX C-library symbol when the runtime C is co-linked into a standalone
+// executable: the runtime's call to `open()`/`mkdir()` then binds to the Vyb
+// function and recurses forever (#519). Route every libc file primitive
+// through raw syscalls (Linux) so the runtime never references the colliding
+// `open`/`close`/`read`/`write`/`mkdir` symbols directly. On non-Linux
+// platforms we fall back to the libc calls, which still works where the
+// collision does not occur.
 #if defined(__linux__)
 #include <sys/syscall.h>
 static int vyb_raw_open(const char* path, int flags, unsigned mode) {
@@ -203,6 +204,9 @@ static ssize_t vyb_raw_read(int fd, void* buf, size_t count) {
 static ssize_t vyb_raw_write(int fd, const void* buf, size_t count) {
     return syscall(SYS_write, fd, buf, count);
 }
+static int vyb_raw_mkdir(const char* path, unsigned mode) {
+    return (int)syscall(SYS_mkdirat, AT_FDCWD, path, mode);
+}
 #else
 static int vyb_raw_open(const char* path, int flags, unsigned mode) {
     return open(path, flags, mode);
@@ -215,6 +219,9 @@ static ssize_t vyb_raw_read(int fd, void* buf, size_t count) {
 }
 static ssize_t vyb_raw_write(int fd, const void* buf, size_t count) {
     return write(fd, buf, count);
+}
+static int vyb_raw_mkdir(const char* path, unsigned mode) {
+    return mkdir(path, mode);
 }
 #endif
 
@@ -1184,9 +1191,10 @@ VYB_WEAK int64_t __vyb_file_open(const char* path, int64_t flags) {
 
 // #195 Item 1: recursively create `path` (all missing parent components), and be
 // idempotent when a component already exists as a directory. Returns 0 on
-// success, -1 on failure (other than EEXIST), with errno captured. Prefixed
-// (`__vyb_`) so it never collides with libc `mkdir` when the runtime is
-// co-linked into a standalone executable.
+// success, -1 on failure (other than EEXIST), with errno captured. The helper
+// is prefixed (`__vyb_`) and reaches the kernel through vyb_raw_mkdir, so a
+// standalone executable that defines a bare Vyb `mkdir` function cannot
+// interpose on this call and recurse into itself (#519).
 VYB_WEAK int64_t __vyb_mkdir(const char* path) {
     if (!path || !*path) { errno = EINVAL; return -1; }
     size_t n = strlen(path);
@@ -1198,7 +1206,7 @@ VYB_WEAK int64_t __vyb_mkdir(const char* path) {
         if (*p == '/' || *p == '\0') {
             char saved = *p;
             *p = '\0';
-            if (mkdir(buf, 0755) != 0 && errno != EEXIST) { rc = -1; }
+            if (vyb_raw_mkdir(buf, 0755) != 0 && errno != EEXIST) { rc = -1; }
             *p = saved;
             if (rc != 0 || saved == '\0') break;
         }
