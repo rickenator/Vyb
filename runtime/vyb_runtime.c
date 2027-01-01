@@ -55,6 +55,15 @@
 #define VYB_WEAK
 #endif
 
+// Environment access helpers (defined after the raw syscall helpers; Linux keeps
+// its own table under /proc/self/environ so libc getenv/setenv/unsetenv symbols
+// are never referenced).
+static const char* vyb_env_getvar(const char* name);
+static int vyb_env_setvar(const char* name, const char* value);
+static int vyb_env_unsetvar(const char* name);
+static char** vyb_env_build_envp(void);
+static void vyb_env_free_envp(char** envp);
+
 /* ---- retired-buffer quarantine -------------------------------------------
  * The string registry's release path frees the buffer at refs==0. A stale
  * pointer (a value-semantics copy held past the free, or a late release)
@@ -84,7 +93,7 @@ static size_t vyb_strq_bytes = 0;                 // held-byte total
 static size_t vyb_strq_max_bytes = 0;             // 0 = uninitialized; lazy from VYB_STRQ_MB
 static size_t vyb_strq_budget(void) {
     if (vyb_strq_max_bytes == 0) {
-        const char* mb = getenv("VYB_STRQ_MB");
+        const char* mb = vyb_env_getvar("VYB_STRQ_MB");
         long v = mb ? atol(mb) : 512;
         if (v <= 0) v = 512;
         vyb_strq_max_bytes = (size_t)v * 1024 * 1024;
@@ -151,7 +160,7 @@ void vyb_strq_push(void* p) {
     size_t sz = VYB_STRQ_USABLE(p);
     if (vyb_strq_count == VYB_STRQ_CAP) {
         void* old = vyb_strq_ring[vyb_strq_head];
-        if (getenv("VYB_STR_TRACE")) fprintf(stderr, "FREE-EVICT %p\n", old);
+        if (vyb_env_getvar("VYB_STR_TRACE")) fprintf(stderr, "FREE-EVICT %p\n", old);
         vyb_strq_bytes -= VYB_STRQ_USABLE(old);
         vyb_strq_set_remove(old);
         free(old);
@@ -164,7 +173,7 @@ void vyb_strq_push(void* p) {
     // Byte-budget eviction: drop the oldest entries until the new buffer fits.
     while (vyb_strq_count > 0 && vyb_strq_bytes + sz > vyb_strq_budget()) {
         void* old = vyb_strq_ring[vyb_strq_head];
-        if (getenv("VYB_STR_TRACE")) fprintf(stderr, "FREE-EVICT %p\n", old);
+        if (vyb_env_getvar("VYB_STR_TRACE")) fprintf(stderr, "FREE-EVICT %p\n", old);
         vyb_strq_bytes -= VYB_STRQ_USABLE(old);
         vyb_strq_set_remove(old);
         free(old);
@@ -277,6 +286,34 @@ static int vyb_raw_getsockopt(int fd, int level, int optname, void* val, socklen
 static int vyb_raw_getsockname(int fd, struct sockaddr* addr, socklen_t* len) {
     return (int)syscall(SYS_getsockname, fd, addr, len);
 }
+static int vyb_raw_clock_gettime(int clockid, struct timespec* ts) {
+    return (int)syscall(SYS_clock_gettime, clockid, ts);
+}
+static int vyb_raw_nanosleep(const struct timespec* req, struct timespec* rem) {
+    return (int)syscall(SYS_nanosleep, req, rem);
+}
+static void vyb_raw_exit(int code) {
+    syscall(SYS_exit_group, code);
+    for (;;) { }
+}
+static int vyb_raw_getpid(void) {
+    return (int)syscall(SYS_getpid);
+}
+static int vyb_raw_pipe(int fds[2]) {
+    return (int)syscall(SYS_pipe2, fds, 0);
+}
+static int vyb_raw_dup2(int oldfd, int newfd) {
+    return (int)syscall(SYS_dup2, oldfd, newfd);
+}
+static int vyb_raw_execve(const char* path, char* const argv[], char* const envp[]) {
+    return (int)syscall(SYS_execve, path, argv, envp);
+}
+static int vyb_raw_wait4(int pid, int* status, int options) {
+    return (int)syscall(SYS_wait4, pid, status, options, NULL);
+}
+static int vyb_raw_fork(void) {
+    return (int)syscall(SYS_clone, (long)SIGCHLD, (long)0, (long)0, (long)0, (long)0);
+}
 #else
 static int vyb_raw_open(const char* path, int flags, unsigned mode) {
     return open(path, flags, mode);
@@ -354,6 +391,35 @@ static int vyb_raw_getsockopt(int fd, int level, int optname, void* val, socklen
 }
 static int vyb_raw_getsockname(int fd, struct sockaddr* addr, socklen_t* len) {
     return getsockname(fd, addr, len);
+}
+static int vyb_raw_clock_gettime(int clockid, struct timespec* ts) {
+    return clock_gettime(clockid, ts);
+}
+static int vyb_raw_nanosleep(const struct timespec* req, struct timespec* rem) {
+    return nanosleep(req, rem);
+}
+static void vyb_raw_exit(int code) {
+    exit(code);
+}
+static int vyb_raw_getpid(void) {
+    return (int)getpid();
+}
+static int vyb_raw_pipe(int fds[2]) {
+    return pipe(fds);
+}
+static int vyb_raw_dup2(int oldfd, int newfd) {
+    return dup2(oldfd, newfd);
+}
+static int vyb_raw_execve(const char* path, char* const argv[], char* const envp[]) {
+    return execve(path, argv, envp);
+}
+static int vyb_raw_wait4(int pid, int* status, int options) {
+    int r;
+    do { r = waitpid(pid, status, options); } while (r < 0 && errno == EINTR);
+    return r;
+}
+static int vyb_raw_fork(void) {
+    return (int)fork();
 }
 #endif
 
@@ -605,11 +671,16 @@ static int vyb_hosts_lookup(const char* host, char* out, size_t outsz) {
     return found;
 }
 
-typedef struct { char ip[64]; int family; } vyb_ns_t;
+typedef struct { char ip[64]; int family; int port; } vyb_ns_t;
 
 static int vyb_resolv_conf(vyb_ns_t* ns, int max_ns, char search[][128], int max_search, int* out_nsearch) {
     int nns = 0, nsearch = 0;
-    char* buf = vyb_slurp_file("/etc/resolv.conf");
+    // Test hook: VYB_RESOLV_CONF points the resolver at an alternate file
+    // (used by the AOT DNS-over-TCP regression); nameservers may carry an
+    // explicit "@port" suffix (nonstandard extension, default 53).
+    const char* rc_env = vyb_env_getvar("VYB_RESOLV_CONF");
+    const char* rc_path = (rc_env && *rc_env) ? rc_env : "/etc/resolv.conf";
+    char* buf = vyb_slurp_file(rc_path);
     if (!buf) return 0;
     char* line = buf;
     while (line && *line) {
@@ -626,18 +697,32 @@ static int vyb_resolv_conf(vyb_ns_t* ns, int max_ns, char search[][128], int max
                 char* val = p;
                 while (*p && !vyb_is_space((unsigned char)*p) && *p != '#') p++;
                 size_t vlen = (size_t)(p - val);
-                if (vlen > 0 && vlen < sizeof(ns[0].ip) && nns < max_ns) {
+                if (vlen > 0 && vlen < 64 && nns < max_ns) {
                     char tmp[64];
                     memcpy(tmp, val, vlen);
                     tmp[vlen] = '\0';
+                    int ns_port = 53;
+                    char* portsep = strchr(tmp, '@');
+                    if (portsep) {
+                        *portsep = '\0';
+                        int pv = 0, pd = 0;
+                        for (const char* pp = portsep + 1; *pp; ++pp) {
+                            if (*pp < '0' || *pp > '9') { pd = 0; break; }
+                            pv = pv * 10 + (*pp - '0');
+                            if (++pd > 5) break;
+                        }
+                        if (pd > 0 && pv > 0 && pv <= 65535) ns_port = pv;
+                    }
                     unsigned char v4[4], v6[16];
                     if (vyb_pton4(tmp, v4)) {
                         snprintf(ns[nns].ip, sizeof(ns[nns].ip), "%s", tmp);
                         ns[nns].family = AF_INET;
+                        ns[nns].port = ns_port;
                         nns++;
                     } else if (vyb_pton6(tmp, v6)) {
                         snprintf(ns[nns].ip, sizeof(ns[nns].ip), "%s", tmp);
                         ns[nns].family = AF_INET6;
+                        ns[nns].port = ns_port;
                         nns++;
                     }
                 }
@@ -748,7 +833,57 @@ static uint32_t vyb_net_random_u32(void) {
     return rnd;
 }
 
-static int vyb_dns_query_a(const char* name, const char* ns_ip, int family,
+static int vyb_dns_write_all(int fd, const unsigned char* buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = vyb_raw_write(fd, buf + off, len - off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+static int vyb_dns_read_all(int fd, unsigned char* buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = vyb_raw_read(fd, buf + off, len - off);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return -1;
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+// DNS over TCP: 2-byte length prefix each way (RFC 1035 §4.2.2), used when a
+// UDP reply sets the TC (truncated) bit. Returns the response length or -1.
+static ssize_t vyb_dns_tcp_exchange(const unsigned char* q, size_t qlen,
+                                    const struct sockaddr* sa, socklen_t salen,
+                                    int family, unsigned char* resp, size_t cap) {
+    int fd = vyb_raw_socket(family, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    struct timeval tv;
+    tv.tv_sec = 2;
+    tv.tv_usec = 0;
+    vyb_raw_setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    vyb_raw_setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (vyb_raw_connect(fd, sa, salen) != 0) { vyb_raw_close(fd); return -1; }
+    unsigned char hdr[2];
+    hdr[0] = (unsigned char)(qlen >> 8);
+    hdr[1] = (unsigned char)(qlen & 0xFF);
+    ssize_t ret = -1;
+    if (vyb_dns_write_all(fd, hdr, 2) == 0 &&
+        vyb_dns_write_all(fd, q, qlen) == 0 &&
+        vyb_dns_read_all(fd, hdr, 2) == 0) {
+        size_t rlen = ((size_t)hdr[0] << 8) | hdr[1];
+        if (rlen >= 12 && rlen <= cap && vyb_dns_read_all(fd, resp, rlen) == 0)
+            ret = (ssize_t)rlen;
+    }
+    vyb_raw_close(fd);
+    return ret;
+}
+
+static int vyb_dns_query_a(const char* name, const char* ns_ip, int family, int port,
                            char* out, size_t outsz, int depth) {
     unsigned char q[512];
     int qname_len = vyb_dns_encode_name(name, q + 12, sizeof(q) - 16);
@@ -773,7 +908,7 @@ static int vyb_dns_query_a(const char* name, const char* ns_ip, int family,
         unsigned char v4[4];
         if (!vyb_pton4(ns_ip, v4)) return 0;
         sa4.sin_family = AF_INET;
-        sa4.sin_port = htons(53);
+        sa4.sin_port = htons((uint16_t)port);
         memcpy(&sa4.sin_addr, v4, 4);
         sa = (struct sockaddr*)&sa4;
         salen = sizeof(sa4);
@@ -782,7 +917,7 @@ static int vyb_dns_query_a(const char* name, const char* ns_ip, int family,
         if (!vyb_pton6(ns_ip, v6)) return 0;
         memset(&sa6, 0, sizeof(sa6));
         sa6.sin6_family = AF_INET6;
-        sa6.sin6_port = htons(53);
+        sa6.sin6_port = htons((uint16_t)port);
         memcpy(&sa6.sin6_addr, v6, 16);
         sa = (struct sockaddr*)&sa6;
         salen = sizeof(sa6);
@@ -798,11 +933,19 @@ static int vyb_dns_query_a(const char* name, const char* ns_ip, int family,
     int ok = 0;
     for (int attempt = 0; attempt < 2 && !ok; ++attempt) {
         if (vyb_raw_sendto(fd, q, pos, 0, sa, salen) < 0) continue;
-        unsigned char resp[2048];
+        unsigned char resp[4096];
         ssize_t n = vyb_raw_recvfrom(fd, resp, sizeof(resp), 0, NULL, NULL);
         if (n < 12) continue;
         if ((((unsigned)resp[0] << 8) | resp[1]) != id) continue;
         unsigned flags = ((unsigned)resp[2] << 8) | resp[3];
+        if (flags & 0x0200) {
+            // TC set: retry the same query over TCP.
+            ssize_t tn = vyb_dns_tcp_exchange(q, pos, sa, salen, family, resp, sizeof(resp));
+            if (tn < 12) continue;
+            n = tn;
+            if ((((unsigned)resp[0] << 8) | resp[1]) != id) continue;
+            flags = ((unsigned)resp[2] << 8) | resp[3];
+        }
         if (!(flags & 0x8000)) continue;      // not a response
         if ((flags & 0x000F) != 0) continue;  // rcode error
         unsigned qd = ((unsigned)resp[4] << 8) | resp[5];
@@ -831,7 +974,7 @@ static int vyb_dns_query_a(const char* name, const char* ns_ip, int family,
             off = rdata + rdlen;
         }
         if (!ok && cname[0] && depth < 3)
-            ok = vyb_dns_query_a(cname, ns_ip, family, out, outsz, depth + 1);
+            ok = vyb_dns_query_a(cname, ns_ip, family, port, out, outsz, depth + 1);
     }
     vyb_raw_close(fd);
     return ok;
@@ -865,11 +1008,194 @@ static int vyb_resolve_host_ipv4(const char* host, char* out, size_t outsz) {
     if (ncand == 0) snprintf(cand[ncand++], sizeof(cand[0]), "%s", host);
     for (int c = 0; c < ncand; ++c)
         for (int i = 0; i < nns; ++i)
-            if (vyb_dns_query_a(cand[c], ns[i].ip, ns[i].family, out, outsz, 0)) return 1;
+            if (vyb_dns_query_a(cand[c], ns[i].ip, ns[i].family, ns[i].port, out, outsz, 0)) return 1;
     errno = ENOENT;
     return 0;
 }
 #endif  // __linux__
+
+// ============================================================================
+// PROCESS ENVIRONMENT (avoid libc getenv/setenv/unsetenv interposition)
+// ============================================================================
+// On Linux the runtime keeps its own environment table (seeded from
+// /proc/self/environ) and builds envp for child processes itself, so a bare Vyb
+// free function named getenv/setenv/unsetenv cannot interpose on the runtime.
+// Non-Linux falls back to the libc calls.
+#if defined(__linux__)
+typedef struct { char* name; char* value; } vyb_env_entry;
+static vyb_env_entry* vyb_env_entries = NULL;
+static size_t vyb_env_count = 0, vyb_env_cap = 0;
+static int vyb_env_loaded = 0;
+
+static char* vyb_env_dup(const char* s, size_t n) {
+    char* p = (char*)malloc(n + 1);
+    if (!p) return NULL;
+    memcpy(p, s, n);
+    p[n] = '\0';
+    return p;
+}
+
+static void vyb_env_ensure_loaded(void) {
+    if (vyb_env_loaded) return;
+    vyb_env_loaded = 1;
+    int fd = vyb_raw_open("/proc/self/environ", O_RDONLY, 0);
+    if (fd < 0) return;
+    size_t cap = 4096, len = 0;
+    char* buf = (char*)malloc(cap);
+    if (!buf) { vyb_raw_close(fd); return; }
+    for (;;) {
+        if (len == cap) {
+            if (cap >= 262144) break;
+            size_t nc = cap * 2;
+            char* nb = (char*)realloc(buf, nc);
+            if (!nb) break;
+            buf = nb;
+            cap = nc;
+        }
+        ssize_t n = vyb_raw_read(fd, buf + len, cap - len);
+        if (n <= 0) break;
+        len += (size_t)n;
+    }
+    vyb_raw_close(fd);
+    size_t pos = 0;
+    while (pos < len) {
+        size_t start = pos;
+        while (pos < len && buf[pos] != '\0') pos++;
+        size_t elen = pos - start;
+        if (pos < len) pos++;
+        if (elen == 0) continue;
+        size_t nlen = 0;
+        while (nlen < elen && buf[start + nlen] != '=') nlen++;
+        if (nlen == 0 || nlen == elen) continue;
+        size_t vlen = elen - nlen - 1;
+        char* name = vyb_env_dup(buf + start, nlen);
+        char* value = vyb_env_dup(buf + start + nlen + 1, vlen);
+        if (!name || !value) { free(name); free(value); continue; }
+        if (vyb_env_count == vyb_env_cap) {
+            size_t nc = vyb_env_cap ? vyb_env_cap * 2 : 32;
+            vyb_env_entry* ne = (vyb_env_entry*)realloc(vyb_env_entries, nc * sizeof(*ne));
+            if (!ne) { free(name); free(value); continue; }
+            vyb_env_entries = ne;
+            vyb_env_cap = nc;
+        }
+        vyb_env_entries[vyb_env_count].name = name;
+        vyb_env_entries[vyb_env_count].value = value;
+        vyb_env_count++;
+    }
+    free(buf);
+}
+
+static int vyb_env_valid_name(const char* name) {
+    if (!name || !*name) return 0;
+    for (const char* p = name; *p; ++p) {
+        if (*p == '=') return 0;
+    }
+    return 1;
+}
+
+static long vyb_env_find(const char* name) {
+    size_t nlen = strlen(name);
+    for (size_t i = 0; i < vyb_env_count; ++i) {
+        if (strncmp(vyb_env_entries[i].name, name, nlen) == 0 &&
+            vyb_env_entries[i].name[nlen] == '\0') return (long)i;
+    }
+    return -1;
+}
+
+static const char* vyb_env_getvar(const char* name) {
+    if (!vyb_env_valid_name(name)) return NULL;
+    vyb_env_ensure_loaded();
+    long i = vyb_env_find(name);
+    return i >= 0 ? vyb_env_entries[i].value : NULL;
+}
+
+static int vyb_env_setvar(const char* name, const char* value) {
+    if (!vyb_env_valid_name(name) || !value) return -1;
+    vyb_env_ensure_loaded();
+    size_t vlen = strlen(value);
+    long i = vyb_env_find(name);
+    if (i >= 0) {
+        char* nv = vyb_env_dup(value, vlen);
+        if (!nv) return -1;
+        free(vyb_env_entries[i].value);
+        vyb_env_entries[i].value = nv;
+        return 0;
+    }
+    char* nm = vyb_env_dup(name, strlen(name));
+    char* nv = vyb_env_dup(value, vlen);
+    if (!nm || !nv) { free(nm); free(nv); return -1; }
+    if (vyb_env_count == vyb_env_cap) {
+        size_t nc = vyb_env_cap ? vyb_env_cap * 2 : 32;
+        vyb_env_entry* ne = (vyb_env_entry*)realloc(vyb_env_entries, nc * sizeof(*ne));
+        if (!ne) { free(nm); free(nv); return -1; }
+        vyb_env_entries = ne;
+        vyb_env_cap = nc;
+    }
+    vyb_env_entries[vyb_env_count].name = nm;
+    vyb_env_entries[vyb_env_count].value = nv;
+    vyb_env_count++;
+    return 0;
+}
+
+static int vyb_env_unsetvar(const char* name) {
+    if (!vyb_env_valid_name(name)) return 0;
+    vyb_env_ensure_loaded();
+    long i = vyb_env_find(name);
+    if (i < 0) return 0;
+    free(vyb_env_entries[i].name);
+    free(vyb_env_entries[i].value);
+    vyb_env_count--;
+    if ((size_t)i != vyb_env_count)
+        vyb_env_entries[i] = vyb_env_entries[vyb_env_count];
+    return 0;
+}
+
+static char** vyb_env_build_envp(void) {
+    vyb_env_ensure_loaded();
+    char** envp = (char**)malloc((vyb_env_count + 1) * sizeof(char*));
+    if (!envp) return NULL;
+    size_t out = 0;
+    for (size_t i = 0; i < vyb_env_count; ++i) {
+        size_t nl = strlen(vyb_env_entries[i].name);
+        size_t vl = strlen(vyb_env_entries[i].value);
+        char* kv = (char*)malloc(nl + 1 + vl + 1);
+        if (!kv) {
+            for (size_t j = 0; j < out; ++j) free(envp[j]);
+            free(envp);
+            return NULL;
+        }
+        memcpy(kv, vyb_env_entries[i].name, nl);
+        kv[nl] = '=';
+        memcpy(kv + nl + 1, vyb_env_entries[i].value, vl);
+        kv[nl + 1 + vl] = '\0';
+        envp[out++] = kv;
+    }
+    envp[out] = NULL;
+    return envp;
+}
+
+static void vyb_env_free_envp(char** envp) {
+    if (!envp) return;
+    for (char** p = envp; *p; ++p) free(*p);
+    free(envp);
+}
+#else
+static const char* vyb_env_getvar(const char* name) {
+    return getenv(name);
+}
+static int vyb_env_setvar(const char* name, const char* value) {
+    return setenv(name, value, 1);
+}
+static int vyb_env_unsetvar(const char* name) {
+    return unsetenv(name);
+}
+static char** vyb_env_build_envp(void) {
+    return NULL;
+}
+static void vyb_env_free_envp(char** envp) {
+    (void)envp;
+}
+#endif
 
 // ============================================================================
 // LARGE-BLOCK POOL (__vyb_pool_alloc / __vyb_pool_free)
@@ -1027,7 +1353,7 @@ VYB_WEAK void* __vyb_pool_alloc(size_t size) {
         pthread_mutex_lock(&g_vyb_pool_lock);
         vyb_live_insert(base, payload);
         pthread_mutex_unlock(&g_vyb_pool_lock);
-        if (getenv("VYB_POOL_TRACE")) fprintf(stderr, "pool_alloc(%zu) -> %p\n", size, base);
+        if (vyb_env_getvar("VYB_POOL_TRACE")) fprintf(stderr, "pool_alloc(%zu) -> %p\n", size, base);
         return base;
     }
     return malloc(size);
@@ -1059,7 +1385,7 @@ VYB_WEAK void __vyb_pool_free(void* p) {
     for (size_t qi = 0; qi < vyb_strq_count; ++qi) {
         size_t idx = (vyb_strq_head + qi) % VYB_STRQ_CAP;
         if (vyb_strq_ring[idx] == p) {
-            if (getenv("VYB_STR_TRACE")) fprintf(stderr, "QUAR-ABSORB %p\n", p);
+            if (vyb_env_getvar("VYB_STR_TRACE")) fprintf(stderr, "QUAR-ABSORB %p\n", p);
             return;
         }
     }
@@ -1067,7 +1393,7 @@ VYB_WEAK void __vyb_pool_free(void* p) {
          * would abort in libc. Hold it mapped in the quarantine instead: the
          * second foreign free hits the absorb scan above and returns; the
          * eviction frees it exactly once. */
-        if (getenv("VYB_STR_TRACE")) fprintf(stderr, "FREE-F %p ra=%p\n", p, __builtin_return_address(0));
+        if (vyb_env_getvar("VYB_STR_TRACE")) fprintf(stderr, "FREE-F %p ra=%p\n", p, __builtin_return_address(0));
         vyb_strq_push(p);
         return;
     }
@@ -1159,7 +1485,7 @@ static void vyb_str_reg_init(void) {
     // unbounded and multi-MB workloads just work (#189).
     size_t start = VYB_STR_REG_CAP;
     size_t maxcap = (size_t)-1;                  // unbounded by default
-    const char* e = getenv("VYB_STR_REG_CAP");
+    const char* e = vyb_env_getvar("VYB_STR_REG_CAP");
     if (e && *e) {
         unsigned long v = strtoul(e, NULL, 0);
         if (v >= 4) {
@@ -1176,7 +1502,7 @@ static void vyb_str_reg_init(void) {
             "Vyb runtime fatal: cannot allocate the string reference-count "
             "registry (calloc failed). Lower VYB_STR_REG_CAP. Aborting.\n";
         (void)!!vyb_raw_write(2, msg, sizeof(msg) - 1);
-        exit(1);
+        vyb_raw_exit(1);
     }
     vyb_str_max_cap = maxcap;
     atomic_store_explicit(&vyb_str_eff_cap, start, memory_order_relaxed);
@@ -1211,7 +1537,7 @@ static void vyb_str_reg_exhausted(void) {
         "not grow (out of memory). Aborting rather than leaving an allocation "
         "untracked.\n";
     (void)!!vyb_raw_write(2, msg, sizeof(msg) - 1);
-    exit(1);
+    vyb_raw_exit(1);
 }
 
 // An open-addressing hash table with linear probing. Freed buffers leave a
@@ -1421,7 +1747,7 @@ static void vyb_string_register_refs(void* p, int64_t initial_refs) {
         }
         vyb_str_live++;
     }
-    if (getenv("VYB_STR_TRACE")) {
+    if (vyb_env_getvar("VYB_STR_TRACE")) {
         void* cp = s ? atomic_load_explicit(&s->p, memory_order_relaxed) : NULL;
         fprintf(stderr, "REG %p refs=%lld size=%zu\n", p,
                 s && cp == p ? (long long)atomic_load_explicit(&s->refs, memory_order_relaxed) : -999LL,
@@ -1451,14 +1777,14 @@ VYB_WEAK void __vyb_string_register_borrowed(void* p) {
 // entries, tombstones, table capacity, and process RSS. Called from drivers'
 // per-layer loops (VYB_STR_STATS=1 gates the print). Never fails.
 VYB_WEAK void vyb_str_stats(void) {
-    if (getenv("VYB_STR_STATS") == NULL) return;
+    if (vyb_env_getvar("VYB_STR_STATS") == NULL) return;
     pthread_mutex_lock(&vyb_str_reg_lock);
     size_t cap = vyb_str_capacity();
     vyb_str_ref* reg = vyb_str_table();
     size_t live_bytes = 0, live_big = 0;
     // VYB_STR_DUMP=1: a per-bucket size histogram of the live set, so a
     // leaking size class names itself (the ~296KB dump/digest strings).
-    int dump = getenv("VYB_STR_DUMP") != NULL;
+    int dump = vyb_env_getvar("VYB_STR_DUMP") != NULL;
     size_t b[6] = {0,0,0,0,0,0}; size_t bb[6] = {0,0,0,0,0,0};
     for (size_t i = 0; i < cap; ++i) {
         void* p = atomic_load_explicit(&reg[i].p, memory_order_relaxed);
@@ -1492,7 +1818,7 @@ VYB_WEAK void* __vyb_string_retain(void* p) {
     vyb_str_ref* s = vyb_str_lookup_slot(p);
     if (s && atomic_load_explicit(&s->p, memory_order_acquire) == p) {
         atomic_fetch_add_explicit(&s->refs, 1, memory_order_relaxed);
-        if (getenv("VYB_STR_TRACE")) fprintf(stderr, "RET %p\n", p);
+        if (vyb_env_getvar("VYB_STR_TRACE")) fprintf(stderr, "RET %p\n", p);
     }
     vyb_str_rdr_leave();
     return p;
@@ -1514,7 +1840,7 @@ void __vyb_string_release(void* p) {
     int quarantined = vyb_strq_holds(p);
     pthread_mutex_unlock(&vyb_str_reg_lock);
     if (quarantined) {
-        if (getenv("VYB_STR_TRACE")) fprintf(stderr, "QUAR-ABSORB-REL %p\n", p);
+        if (vyb_env_getvar("VYB_STR_TRACE")) fprintf(stderr, "QUAR-ABSORB-REL %p\n", p);
         return;
     }
     vyb_str_rdr_enter();
@@ -1524,7 +1850,7 @@ void __vyb_string_release(void* p) {
         return;
     }
     int64_t old = atomic_fetch_sub_explicit(&s->refs, 1, memory_order_acq_rel);
-    if (getenv("VYB_STR_TRACE")) fprintf(stderr, "REL %p old=%lld\n", p, (long long)old);
+    if (vyb_env_getvar("VYB_STR_TRACE")) fprintf(stderr, "REL %p old=%lld\n", p, (long long)old);
     vyb_str_rdr_leave();
     if (old == 1) {
         // Last reference: retire the slot under the register lock so a concurrent
@@ -1534,7 +1860,7 @@ void __vyb_string_release(void* p) {
         pthread_mutex_lock(&vyb_str_reg_lock);
         vyb_str_ref* home = vyb_str_lookup_slot(p);
         if (home && atomic_load_explicit(&home->p, memory_order_acquire) == p) {
-            if (getenv("VYB_STR_TRACE") && p) {
+            if (vyb_env_getvar("VYB_STR_TRACE") && p) {
                 size_t n = strnlen(p, 40);
                 fprintf(stderr, "RETIRE %p len~%zu '%.*s'\n", p, n, (int)n, (char*)p);
             }
@@ -2932,7 +3258,7 @@ VYB_WEAK int64_t __vyb_net_recv_bytes(int64_t fd, int64_t n, int64_t exact, vyb_
 
 static int64_t vyb_net_now_ns(void) {
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    vyb_raw_clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 }
 
@@ -2943,7 +3269,7 @@ static int64_t vyb_net_now_ns(void) {
 static int64_t vyb_net_spin_ns(void) {
     static int64_t cached = -1;
     if (cached < 0) {
-        const char* e = getenv("VYB_NET_SPIN_US");
+        const char* e = vyb_env_getvar("VYB_NET_SPIN_US");
         long long us = e ? atoll(e) : 50;
         if (us < 0) us = 0;
         cached = (int64_t)us * 1000LL;
@@ -3304,7 +3630,7 @@ VYB_WEAK int64_t __vyb_utf8_valid(const char* s, int64_t len) {
 VYB_WEAK vyb_file_str __vyb_env_get(const char* name) {
     vyb_file_str r = { NULL, 0 };
     if (!name) return r;
-    const char* v = getenv(name);
+    const char* v = vyb_env_getvar(name);
     if (!v) v = "";
     size_t vlen = strlen(v);
     char* buf = (char*)malloc(vlen + 1);
@@ -3322,7 +3648,7 @@ VYB_WEAK vyb_file_str __vyb_env_get(const char* name) {
 // empty-string value is not confused with "unset".
 VYB_WEAK int64_t __vyb_env_get_opt(const char* name, vyb_file_str* out) {
     if (!name || !out) return 0;
-    const char* v = getenv(name);
+    const char* v = vyb_env_getvar(name);
     if (!v) return 0;
     size_t vlen = strlen(v);
     char* buf = (char*)malloc(vlen + 1);
@@ -3336,12 +3662,12 @@ VYB_WEAK int64_t __vyb_env_get_opt(const char* name, vyb_file_str* out) {
 
 VYB_WEAK int64_t __vyb_env_set(const char* name, const char* value) {
     if (!name || !value) return -1;
-    return (setenv(name, value, 1) == 0) ? 0 : -1;
+    return (vyb_env_setvar(name, value) == 0) ? 0 : -1;
 }
 
 VYB_WEAK int64_t __vyb_env_unset(const char* name) {
     if (!name) return -1;
-    return (unsetenv(name) == 0) ? 0 : -1;
+    return (vyb_env_unsetvar(name) == 0) ? 0 : -1;
 }
 
 // ============================================================================
@@ -3357,8 +3683,8 @@ static uint64_t vyb_rand_next(void) {
         // Self-seed once from clock + pid + address so separate runs (and
         // processes) diverge; keep tests deterministic by seeding explicitly.
         struct timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        uint64_t seed = (uint64_t)getpid() ^ ((uint64_t)ts.tv_sec << 32) ^
+        vyb_raw_clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t seed = (uint64_t)vyb_raw_getpid() ^ ((uint64_t)ts.tv_sec << 32) ^
                         (uint64_t)ts.tv_nsec ^ (uint64_t)(uintptr_t)&vyb_rand_state;
         vyb_rand_state = seed ? seed : 0x9E3779B97F4A7C15ULL;
     }
@@ -3395,6 +3721,109 @@ VYB_WEAK void __vyb_rand_seed(int64_t seed) {
 
 static int vyb_process_last_status = -1;
 
+#if defined(__linux__)
+// Launch `cmd` through /bin/sh -c. When stdout_fd >= 0 the child's stdout is
+// redirected onto it. Returns the child pid, or -1 on fork/env failure. Uses
+// raw syscalls only, so the libc system/popen/pclose symbols are never
+// referenced (a bare Vyb fn of those names cannot interpose on them).
+static int vyb_process_spawn(const char* cmd, int stdout_fd) {
+    char** envp = vyb_env_build_envp();
+    if (!envp) return -1;
+    int pid = vyb_raw_fork();
+    if (pid == 0) {
+        if (stdout_fd >= 0) {
+            vyb_raw_dup2(stdout_fd, 1);
+            vyb_raw_close(stdout_fd);
+        }
+        char* argv[4];
+        argv[0] = (char*)"/bin/sh";
+        argv[1] = (char*)"-c";
+        argv[2] = (char*)cmd;
+        argv[3] = NULL;
+        vyb_raw_execve("/bin/sh", argv, envp);
+        vyb_raw_exit(127);
+    }
+    vyb_env_free_envp(envp);
+    return pid;
+}
+
+// Wait for `pid` and return the decoded status (0..255; 128+sig on signal
+// death; -1 on wait failure), matching the old system/pclose decoding.
+static int vyb_process_wait(int pid) {
+    int status = 0;
+    int r;
+    do {
+        r = vyb_raw_wait4(pid, &status, 0);
+    } while (r < 0 && errno == EINTR);
+    if (r < 0) return -1;
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
+    return -1;
+}
+
+// Run `cmd`, capturing stdout into an owned registry-registered String. Sets
+// *launched to 1 when the child was forked (even if it produced no output).
+static vyb_file_str vyb_process_capture(const char* cmd, int* launched) {
+    vyb_file_str r = { NULL, 0 };
+    if (launched) *launched = 0;
+    if (!cmd) { vyb_process_last_status = -1; return r; }
+    int fds[2];
+    if (vyb_raw_pipe(fds) != 0) { vyb_process_last_status = -1; return r; }
+    int pid = vyb_process_spawn(cmd, fds[1]);
+    if (pid < 0) {
+        vyb_raw_close(fds[0]);
+        vyb_raw_close(fds[1]);
+        vyb_process_last_status = -1;
+        return r;
+    }
+    vyb_raw_close(fds[1]);
+    if (launched) *launched = 1;
+    size_t cap = 4096, len = 0;
+    char* buf = (char*)malloc(cap);
+    if (!buf) { vyb_raw_close(fds[0]); vyb_process_wait(pid); vyb_process_last_status = -1; return r; }
+    for (;;) {
+        if (len + 4096 + 1 > cap) {
+            size_t nc = cap * 2;
+            char* nb = (char*)realloc(buf, nc);
+            if (!nb) { free(buf); vyb_raw_close(fds[0]); vyb_process_wait(pid); vyb_process_last_status = -1; return r; }
+            buf = nb;
+            cap = nc;
+        }
+        ssize_t n = vyb_raw_read(fds[0], buf + len, cap - len - 1);
+        if (n > 0) { len += (size_t)n; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    vyb_raw_close(fds[0]);
+    vyb_process_last_status = vyb_process_wait(pid);
+    buf[len] = '\0';
+    __vyb_string_register(buf);
+    r.ptr = buf;
+    r.len = (int64_t)len;
+    return r;
+}
+
+VYB_WEAK int64_t __vyb_exec_run(const char* cmd) {
+    if (!cmd) return -1;
+    int pid = vyb_process_spawn(cmd, -1);
+    if (pid < 0) { vyb_process_last_status = -1; return -1; }
+    vyb_process_last_status = vyb_process_wait(pid);
+    return (int64_t)vyb_process_last_status;
+}
+
+VYB_WEAK vyb_file_str __vyb_exec_output(const char* cmd) {
+    return vyb_process_capture(cmd, NULL);
+}
+
+VYB_WEAK int64_t __vyb_exec_output_opt(const char* cmd, vyb_file_str* out) {
+    if (!out) return 0;
+    int launched = 0;
+    vyb_file_str r = vyb_process_capture(cmd, &launched);
+    if (!launched) return 0;
+    *out = r;
+    return 1;
+}
+#else
 VYB_WEAK int64_t __vyb_exec_run(const char* cmd) {
     if (!cmd) return -1;
     int st = system(cmd);
@@ -3435,11 +3864,6 @@ VYB_WEAK vyb_file_str __vyb_exec_output(const char* cmd) {
     return r;
 }
 
-// Lossless stdout capture: returns 1 and writes the captured stdout to *out when
-// the command launched (even if it produced no output), or 0 when it could not be
-// launched. Unlike __vyb_exec_output (which returns "" for both launch failure
-// and genuinely empty stdout), a successful empty-output run is distinct from a
-// launch failure. The child's exit status is still recorded for __vyb_exec_status.
 VYB_WEAK int64_t __vyb_exec_output_opt(const char* cmd, vyb_file_str* out) {
     if (!out) return 0;
     vyb_file_str r = { NULL, 0 };
@@ -3471,6 +3895,7 @@ VYB_WEAK int64_t __vyb_exec_output_opt(const char* cmd, vyb_file_str* out) {
     *out = r;
     return 1;
 }
+#endif
 
 VYB_WEAK int64_t __vyb_exec_status(void) {
     return (int64_t)vyb_process_last_status;
@@ -4029,19 +4454,19 @@ VYB_WEAK char* __vyb_tls_error_message(void) {
 
 VYB_WEAK int64_t __vyb_time_epoch_secs(void) {
     struct timespec ts;
-    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return -1;
+    if (vyb_raw_clock_gettime(CLOCK_REALTIME, &ts) != 0) return -1;
     return (int64_t)ts.tv_sec;
 }
 
 VYB_WEAK int64_t __vyb_time_epoch_millis(void) {
     struct timespec ts;
-    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return -1;
+    if (vyb_raw_clock_gettime(CLOCK_REALTIME, &ts) != 0) return -1;
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
 }
 
 VYB_WEAK int64_t __vyb_time_nanos(void) {
     struct timespec ts;
-    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return -1;
+    if (vyb_raw_clock_gettime(CLOCK_REALTIME, &ts) != 0) return -1;
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 }
 
@@ -4049,7 +4474,7 @@ VYB_WEAK int64_t __vyb_time_nanos(void) {
 // intervals.
 VYB_WEAK int64_t __vyb_time_mono_millis(void) {
     struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
+    if (vyb_raw_clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
 }
 
@@ -4060,7 +4485,7 @@ VYB_WEAK int64_t __vyb_time_sleep_ms(int64_t millis) {
     req.tv_sec = millis / 1000;
     req.tv_nsec = (millis % 1000) * 1000000L;
     struct timespec rem;
-    while (nanosleep(&req, &rem) != 0 && errno == EINTR) req = rem;
+    while (vyb_raw_nanosleep(&req, &rem) != 0 && errno == EINTR) req = rem;
     return 0;
 }
 
@@ -4608,7 +5033,7 @@ VYB_WEAK int64_t __vyb_chan_select(int64_t* handles, int64_t n) {
             if (ready) return i;
         }
 
-        nanosleep(&ts, NULL);
+        vyb_raw_nanosleep(&ts, NULL);
     }
 }
 // --- agents: lightweight isolated message-passing units -------------------
@@ -5113,7 +5538,7 @@ VYB_WEAK void __vyb_vec_param_copy_check(int64_t bytes, const char* fn, const ch
     static int64_t threshold = -1;
     int64_t t = __atomic_load_n(&threshold, __ATOMIC_RELAXED);
     if (t < 0) {
-        const char* e = getenv("VYB_VEC_COPY_WARN_BYTES");
+        const char* e = vyb_env_getvar("VYB_VEC_COPY_WARN_BYTES");
         t = (e && *e) ? strtoll(e, NULL, 10) : (int64_t)1 << 20;
         if (t < 0) t = 0;
         __atomic_store_n(&threshold, t, __ATOMIC_RELAXED);
@@ -5262,7 +5687,7 @@ static size_t g_async_stack_size = 0;   // 0 = not yet resolved from env
 static size_t async_stack_size(void) {
     if (g_async_stack_size == 0) {
         size_t v = VYB_ASYNC_STACK_SIZE;
-        const char* e = getenv("VYB_ASYNC_STACK_SIZE");
+        const char* e = vyb_env_getvar("VYB_ASYNC_STACK_SIZE");
         if (e && *e) {
             char* end = NULL;
             long n = strtol(e, &end, 10);
@@ -5282,7 +5707,7 @@ static size_t async_stack_size(void) {
 // VYB_WORKER_MAX; this only clamps how many are spawned (also capped by CPU count).
 static int async_worker_max(void) {
     int v = VYB_WORKER_MAX;
-    const char* e = getenv("VYB_WORKER_MAX");
+    const char* e = vyb_env_getvar("VYB_WORKER_MAX");
     if (e && *e) {
         char* end = NULL;
         long n = strtol(e, &end, 10);
@@ -5480,7 +5905,7 @@ static void* async_worker_main(void* arg) {
                 int64_t diff = g_timers->wake_ms - __vyb_time_mono_millis();
                 if (diff < 1) diff = 1;
                 struct timespec ts;
-                clock_gettime(CLOCK_REALTIME, &ts);
+                vyb_raw_clock_gettime(CLOCK_REALTIME, &ts);
                 ts.tv_sec += diff / 1000;
                 ts.tv_nsec += (long)(diff % 1000) * 1000000L;
                 if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
@@ -6071,7 +6496,7 @@ static void vyb_sigpipe_reg(void) __attribute__((constructor));
 static void vyb_sigpipe_reg(void) { vyb_ignore_sigpipe(); }
 static void vyb_async_atexit_reg(void) __attribute__((constructor));
 static void vyb_async_atexit_reg(void) { atexit(vyb_async_atexit); }void __vyb_vec_copy_verify(void* src, void* dst, long size, long elemsz) {
-    if (!getenv("VYB_STR_TRACE") || !src || !dst) return;
+    if (!vyb_env_getvar("VYB_STR_TRACE") || !src || !dst) return;
     long bytes = size * elemsz;
     const unsigned char* a = (const unsigned char*)src;
     const unsigned char* b = (const unsigned char*)dst;
@@ -6084,10 +6509,10 @@ static void vyb_async_atexit_reg(void) { atexit(vyb_async_atexit); }void __vyb_v
         fprintf(stderr, "VECCOPY-OK bytes=%ld\n", bytes);
 }
 void __vyb_vec_copy_probe(long size, long cap, long elemsz, void* dst) {
-    if (getenv("VYB_STR_TRACE")) fprintf(stderr, "VECCOPY size=%ld cap=%ld elemsz=%ld bytes=%ld dst=%p\n", size, cap, elemsz, cap*elemsz, dst);
+    if (vyb_env_getvar("VYB_STR_TRACE")) fprintf(stderr, "VECCOPY size=%ld cap=%ld elemsz=%ld bytes=%ld dst=%p\n", size, cap, elemsz, cap*elemsz, dst);
 }
 void __vyb_str_site(long n) {
-    if (getenv("VYB_STR_TRACE")) fprintf(stderr, "SITE %ld\n", n);
+    if (vyb_env_getvar("VYB_STR_TRACE")) fprintf(stderr, "SITE %ld\n", n);
 }
 
 
