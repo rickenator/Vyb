@@ -298,6 +298,63 @@ VYB
     return $r
 }
 
+# #519 follow-up, non-syscall socket helpers: getaddrinfo/freeaddrinfo and
+# inet_pton/inet_ntop cannot be routed through raw syscalls, so on Linux the
+# runtime parses/formats addresses locally and resolves names via /etc/hosts +
+# a minimal DNS client. A standalone program defining bare Vyb functions with
+# those names must still resolve "localhost"/a literal and complete a UDP
+# loopback exchange whose peer address is formatted by the runtime.
+aot_resolver_no_interpose() {
+    local work
+    work=$(mktemp -d)
+    cat > "$work/resolve.vyb" <<'VYB'
+import network
+
+share(all)
+inet_pton(a<Int>, b<Int>, c<Int>)<Int> -> { return -301 }
+share(all)
+inet_ntop(a<Int>, b<Int>, c<Int>)<Int> -> { return -302 }
+share(all)
+getaddrinfo(a<Int>, b<Int>, c<Int>, d<Int>)<Int> -> { return -303 }
+share(all)
+freeaddrinfo(a<Int>)<Int> -> { return -304 }
+
+main()<Int> -> {
+    ip<String> = socket_resolve("localhost") else ""
+    if (ip != "127.0.0.1") { return 1 }
+    ip2<String> = socket_resolve("127.0.0.1") else "ERR"
+    if (ip2 != "127.0.0.1") { return 2 }
+    match (udp_bind("127.0.0.1", 0)) {
+        s -> {
+            sp<Int> = s.local_port()
+            if (sp <= 0) { s.close(); return 3 }
+            match (udp_bind("127.0.0.1", 0)) {
+                c -> {
+                    n<Int> = udp_send_to(c, "127.0.0.1", sp, "dgram") else -1
+                    if (n != 5) { c.close(); s.close(); return 4 }
+                    got<String> = udp_recv_from(s, 16) else ""
+                    if (got != "dgram") { c.close(); s.close(); return 5 }
+                    peer<String> = udp_last_peer_ip() else ""
+                    if (peer != "127.0.0.1") { c.close(); s.close(); return 6 }
+                    c.close()
+                    s.close()
+                }
+                ? -> { s.close(); return 7 }
+            }
+        }
+        ? -> { return 8 }
+    }
+    println("interpose-resolver-ok")
+    return 0
+}
+VYB
+    echo "Testing (aot/resolver-interpose): #519 follow-up"
+    aot_build_run_ok "aot_resolver_no_interpose" "$work/resolve.vyb" "$work" "interpose-resolver-ok"
+    local r=$?
+    rm -rf "$work"
+    return $r
+}
+
 echo "Running compilation tests..."
 echo
 
@@ -329,6 +386,7 @@ echo
 aot_mkdir_no_interpose
 aot_pread_pwrite_no_interpose
 aot_socket_no_interpose
+aot_resolver_no_interpose
 
 echo
 echo "=========================================="

@@ -23,6 +23,7 @@
 #include <arpa/inet.h>
 #include <poll.h>
 #include <sys/uio.h>
+#include <sys/time.h>
 #include <termios.h>
 #include <signal.h>
 #include <sys/ioctl.h>
@@ -190,10 +191,12 @@ void vyb_strq_push(void* p) {
 // colliding `open`/`close`/`read`/`write`/`mkdir`/`pread`/`pwrite`/`socket`/
 // `bind`/`listen`/`accept`/`connect`/`send`/`recv`/... symbols directly. On
 // non-Linux platforms we fall back to the libc calls, which still works where
-// the collision does not occur. Non-syscall libc helpers used by the socket
-// layer (getaddrinfo/freeaddrinfo, inet_pton/inet_ntop) still resolve through
-// libc by name, so a bare Vyb function with one of those names can still
-// interpose on them.
+// the collision does not occur. Non-syscall helpers used by the socket layer
+// (getaddrinfo/freeaddrinfo, inet_pton/inet_ntop) are handled below: address
+// literals are parsed/formatted locally everywhere, and on Linux hostname
+// resolution reads /etc/hosts + speaks DNS over vyb_raw_socket, so no bare Vyb
+// function with one of those names can interpose there either. Non-Linux keeps
+// libc getaddrinfo/freeaddrinfo.
 #if defined(__linux__)
 #include <sys/syscall.h>
 static int vyb_raw_open(const char* path, int flags, unsigned mode) {
@@ -353,6 +356,520 @@ static int vyb_raw_getsockname(int fd, struct sockaddr* addr, socklen_t* len) {
     return getsockname(fd, addr, len);
 }
 #endif
+
+// ============================================================================
+// PORTABLE ADDRESS HELPERS + LINUX RESOLVER (avoid libc symbol interposition)
+// ============================================================================
+// inet_pton/inet_ntop/getaddrinfo/freeaddrinfo are not syscalls, so they
+// cannot be routed through the vyb_raw_* helpers. Parse/format IP literals
+// locally and (on Linux) resolve hostnames through /etc/hosts plus a minimal
+// DNS A-record client over vyb_raw_socket, so a bare Vyb free function named
+// `inet_pton`/`inet_ntop`/`getaddrinfo`/`freeaddrinfo` cannot interpose.
+static int vyb_pton4(const char* src, unsigned char out[4]) {
+    int saw = 0, part = 0, digits = 0, leading_zero = 0;
+    if (!src || !*src) return 0;
+    for (const unsigned char* p = (const unsigned char*)src; ; ++p) {
+        unsigned c = *p;
+        if (c >= '0' && c <= '9') {
+            if (digits == 0) leading_zero = (c == '0');
+            else if (leading_zero) return 0;
+            if (digits == 3) return 0;
+            part = part * 10 + (int)(c - '0');
+            if (part > 255) return 0;
+            digits++;
+        } else if (c == '.' || c == '\0') {
+            if (digits == 0 || digits > 3) return 0;
+            if (saw >= 4) return 0;
+            out[saw++] = (unsigned char)part;
+            part = 0; digits = 0; leading_zero = 0;
+            if (c == '\0') break;
+        } else {
+            return 0;
+        }
+    }
+    return saw == 4;
+}
+
+static int vyb_hex4(const unsigned char* p, int* used) {
+    int v = 0, n = 0;
+    while (n < 4) {
+        unsigned c = p[n];
+        int d;
+        if (c >= '0' && c <= '9') d = (int)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (int)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = (int)(c - 'A' + 10);
+        else break;
+        v = (v << 4) | d;
+        n++;
+    }
+    *used = n;
+    return n ? v : -1;
+}
+
+static int vyb_pton6(const char* src, unsigned char out[16]) {
+    if (!src || !*src) return 0;
+    uint16_t words[8], full[8];
+    int nw = 0, gap = -1;
+    const unsigned char* p = (const unsigned char*)src;
+    if (p[0] == ':') {
+        if (p[1] != ':') return 0;
+        p += 2;
+        gap = 0;
+    }
+    while (*p) {
+        if (nw >= 8) return 0;
+        if (*p == ':') {
+            if (gap >= 0) return 0;
+            gap = nw;
+            p++;
+            if (*p == ':') return 0;
+            continue;
+        }
+        if (strchr((const char*)p, '.') && strchr((const char*)p, ':') == NULL) {
+            unsigned char v4[4];
+            if (!vyb_pton4((const char*)p, v4)) return 0;
+            if (nw + 2 > 8) return 0;
+            words[nw++] = (uint16_t)((v4[0] << 8) | v4[1]);
+            words[nw++] = (uint16_t)((v4[2] << 8) | v4[3]);
+            p += strlen((const char*)p);
+            break;
+        }
+        int used = 0;
+        int v = vyb_hex4(p, &used);
+        if (v < 0) return 0;
+        p += used;
+        words[nw++] = (uint16_t)v;
+        if (*p == ':') {
+            if (p[1] == ':') {
+                if (gap >= 0) return 0;
+                gap = nw;
+                p += 2;
+                if (!*p) break;
+            } else {
+                p++;
+                if (!*p) return 0;
+                if (*p == '.') return 0;
+            }
+        } else if (*p != '\0') {
+            return 0;
+        }
+    }
+    if (gap < 0) {
+        if (nw != 8) return 0;
+        memcpy(full, words, sizeof(full));
+    } else {
+        if (nw >= 8) return 0;
+        int fill = 8 - nw, i = 0;
+        for (; i < gap; ++i) full[i] = words[i];
+        for (int j = 0; j < fill; ++j) full[i++] = 0;
+        for (int j = gap; j < nw; ++j) full[i++] = words[j];
+    }
+    for (int j = 0; j < 8; ++j) {
+        out[2 * j] = (unsigned char)(full[j] >> 8);
+        out[2 * j + 1] = (unsigned char)(full[j] & 0xFF);
+    }
+    return 1;
+}
+
+static const char* vyb_ntop4(const unsigned char* src, char* dst, size_t size) {
+    char tmp[16];
+    int n = snprintf(tmp, sizeof(tmp), "%u.%u.%u.%u", src[0], src[1], src[2], src[3]);
+    if (n < 0 || (size_t)n >= size) return NULL;
+    memcpy(dst, tmp, (size_t)n + 1);
+    return dst;
+}
+
+static const char* vyb_ntop6(const unsigned char* src, char* dst, size_t size) {
+    uint16_t words[8];
+    for (int i = 0; i < 8; ++i)
+        words[i] = (uint16_t)((src[2 * i] << 8) | src[2 * i + 1]);
+    int best = -1, best_len = 0, cur = -1, cur_len = 0;
+    for (int i = 0; i < 8; ++i) {
+        if (words[i] == 0) {
+            if (cur < 0) { cur = i; cur_len = 1; }
+            else cur_len++;
+            if (cur_len > best_len) { best = cur; best_len = cur_len; }
+        } else { cur = -1; cur_len = 0; }
+    }
+    if (best_len < 2) { best = -1; best_len = 0; }
+    char tmp[48];
+    size_t pos = 0;
+    for (int i = 0; i < 8; ) {
+        if (i == 6 && best == 0 && (best_len == 6 || (best_len == 5 && words[5] == 0xffff))) {
+            // IPv4-compatible / IPv4-mapped: print the low 32 bits dotted-quad
+            if (pos > 0 && tmp[pos - 1] != ':') tmp[pos++] = ':';
+            int n = snprintf(tmp + pos, sizeof(tmp) - pos, "%u.%u.%u.%u",
+                             src[12], src[13], src[14], src[15]);
+            if (n < 0 || pos + (size_t)n >= sizeof(tmp)) return NULL;
+            pos += (size_t)n;
+            break;
+        }
+        if (best >= 0 && i == best) {
+            if (pos == 0) { tmp[pos++] = ':'; tmp[pos++] = ':'; }
+            else {
+                if (tmp[pos - 1] != ':') tmp[pos++] = ':';
+                tmp[pos++] = ':';
+            }
+            i += best_len;
+            continue;
+        }
+        if (pos > 0 && tmp[pos - 1] != ':') tmp[pos++] = ':';
+        int n = snprintf(tmp + pos, sizeof(tmp) - pos, "%x", words[i]);
+        if (n < 0 || pos + (size_t)n >= sizeof(tmp)) return NULL;
+        pos += (size_t)n;
+        i++;
+    }
+    if (pos == 0) tmp[pos++] = ':';
+    tmp[pos] = '\0';
+    if (pos >= size) return NULL;
+    memcpy(dst, tmp, pos + 1);
+    return dst;
+}
+
+#if defined(__linux__)
+// Slurp a small config file through raw syscalls (no libc open/read symbol).
+static char* vyb_slurp_file(const char* path) {
+    int fd = vyb_raw_open(path, O_RDONLY, 0);
+    if (fd < 0) return NULL;
+    size_t cap = 4096, len = 0;
+    char* buf = (char*)malloc(cap + 1);
+    if (!buf) { vyb_raw_close(fd); return NULL; }
+    for (;;) {
+        if (len == cap) {
+            if (cap >= 65536) break;
+            size_t nc = cap * 2;
+            char* nb = (char*)realloc(buf, nc + 1);
+            if (!nb) break;
+            buf = nb;
+            cap = nc;
+        }
+        ssize_t n = vyb_raw_read(fd, buf + len, cap - len);
+        if (n <= 0) break;
+        len += (size_t)n;
+    }
+    vyb_raw_close(fd);
+    buf[len] = '\0';
+    return buf;
+}
+
+static int vyb_ascii_lower(int c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
+
+static int vyb_name_eq_ci(const char* a, size_t alen, const char* b) {
+    size_t blen = strlen(b);
+    if (alen != blen) return 0;
+    for (size_t i = 0; i < alen; ++i) {
+        if (vyb_ascii_lower((unsigned char)a[i]) != vyb_ascii_lower((unsigned char)b[i])) return 0;
+    }
+    return 1;
+}
+
+static int vyb_is_space(unsigned char c) { return c == ' ' || c == '\t' || c == '\r'; }
+
+// Look up `host` in /etc/hosts; writes a dotted-quad IPv4 address to out.
+static int vyb_hosts_lookup(const char* host, char* out, size_t outsz) {
+    char* buf = vyb_slurp_file("/etc/hosts");
+    if (!buf) return 0;
+    int found = 0;
+    char* line = buf;
+    while (line && *line && !found) {
+        char* nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        char* p = line;
+        while (*p && vyb_is_space((unsigned char)*p)) p++;
+        if (*p && *p != '#') {
+            char* tok = p;
+            while (*p && !vyb_is_space((unsigned char)*p)) p++;
+            size_t toklen = (size_t)(p - tok);
+            char ipkt[64];
+            if (toklen < sizeof(ipkt)) {
+                memcpy(ipkt, tok, toklen);
+                ipkt[toklen] = '\0';
+                unsigned char v4[4];
+                int is_v4 = vyb_pton4(ipkt, v4) == 1;
+                while (*p) {
+                    while (*p && vyb_is_space((unsigned char)*p)) p++;
+                    if (!*p || *p == '#') break;
+                    char* name = p;
+                    while (*p && !vyb_is_space((unsigned char)*p) && *p != '#') p++;
+                    size_t nlen = (size_t)(p - name);
+                    if (is_v4 && vyb_name_eq_ci(name, nlen, host)) {
+                        found = vyb_ntop4(v4, out, outsz) != NULL;
+                        break;
+                    }
+                }
+            }
+        }
+        line = nl ? nl + 1 : NULL;
+    }
+    free(buf);
+    return found;
+}
+
+typedef struct { char ip[64]; int family; } vyb_ns_t;
+
+static int vyb_resolv_conf(vyb_ns_t* ns, int max_ns, char search[][128], int max_search, int* out_nsearch) {
+    int nns = 0, nsearch = 0;
+    char* buf = vyb_slurp_file("/etc/resolv.conf");
+    if (!buf) return 0;
+    char* line = buf;
+    while (line && *line) {
+        char* nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        char* p = line;
+        while (*p && vyb_is_space((unsigned char)*p)) p++;
+        if (*p && *p != '#' && *p != ';') {
+            char* kw = p;
+            while (*p && !vyb_is_space((unsigned char)*p)) p++;
+            size_t kwlen = (size_t)(p - kw);
+            if (kwlen == 10 && memcmp(kw, "nameserver", 10) == 0) {
+                while (*p && vyb_is_space((unsigned char)*p)) p++;
+                char* val = p;
+                while (*p && !vyb_is_space((unsigned char)*p) && *p != '#') p++;
+                size_t vlen = (size_t)(p - val);
+                if (vlen > 0 && vlen < sizeof(ns[0].ip) && nns < max_ns) {
+                    char tmp[64];
+                    memcpy(tmp, val, vlen);
+                    tmp[vlen] = '\0';
+                    unsigned char v4[4], v6[16];
+                    if (vyb_pton4(tmp, v4)) {
+                        snprintf(ns[nns].ip, sizeof(ns[nns].ip), "%s", tmp);
+                        ns[nns].family = AF_INET;
+                        nns++;
+                    } else if (vyb_pton6(tmp, v6)) {
+                        snprintf(ns[nns].ip, sizeof(ns[nns].ip), "%s", tmp);
+                        ns[nns].family = AF_INET6;
+                        nns++;
+                    }
+                }
+            } else if ((kwlen == 6 && memcmp(kw, "search", 6) == 0) ||
+                       (kwlen == 6 && memcmp(kw, "domain", 6) == 0)) {
+                int is_domain = kwlen == 6 && memcmp(kw, "domain", 6) == 0;
+                while (*p) {
+                    while (*p && vyb_is_space((unsigned char)*p)) p++;
+                    if (!*p || *p == '#' || *p == ';') break;
+                    char* val = p;
+                    while (*p && !vyb_is_space((unsigned char)*p) && *p != '#') p++;
+                    size_t vlen = (size_t)(p - val);
+                    if (vlen > 0 && vlen < 128 && nsearch < max_search) {
+                        memcpy(search[nsearch], val, vlen);
+                        search[nsearch][vlen] = '\0';
+                        nsearch++;
+                    }
+                    if (is_domain) break;
+                }
+            }
+        }
+        line = nl ? nl + 1 : NULL;
+    }
+    free(buf);
+    if (out_nsearch) *out_nsearch = nsearch;
+    return nns;
+}
+
+// Skip a (possibly compressed) DNS wire name at off; *next receives the offset
+// just past the name in the original message.
+static int vyb_dns_skip_name(const unsigned char* msg, size_t len, size_t off, size_t* next) {
+    size_t cur = off;
+    for (;;) {
+        if (cur >= len) return -1;
+        unsigned c = msg[cur];
+        if (c == 0) { cur++; break; }
+        if ((c & 0xC0) == 0xC0) {
+            if (cur + 1 >= len) return -1;
+            cur += 2;
+            break;
+        }
+        if (c & 0xC0) return -1;
+        if (c > 63 || cur + 1 + c > len) return -1;
+        cur += 1 + c;
+    }
+    if (next) *next = cur;
+    return 0;
+}
+
+// Read a wire name (following compression pointers) into out as dotted text.
+static int vyb_dns_read_name(const unsigned char* msg, size_t len, size_t off, char* out, size_t outsz) {
+    size_t pos = 0, cur = off;
+    int jumps = 0, first = 1;
+    for (;;) {
+        if (cur >= len) return -1;
+        unsigned c = msg[cur];
+        if (c == 0) break;
+        if ((c & 0xC0) == 0xC0) {
+            if (cur + 1 >= len) return -1;
+            size_t ptr = ((size_t)(c & 0x3F) << 8) | msg[cur + 1];
+            if (ptr >= len) return -1;
+            cur = ptr;
+            if (++jumps > 16) return -1;
+            continue;
+        }
+        if (c & 0xC0) return -1;
+        if (cur + 1 + c > len) return -1;
+        if (!first) {
+            if (pos + 1 >= outsz) return -1;
+            out[pos++] = '.';
+        }
+        if (pos + c >= outsz) return -1;
+        memcpy(out + pos, msg + cur + 1, c);
+        pos += c;
+        cur += 1 + c;
+        first = 0;
+    }
+    if (pos >= outsz) return -1;
+    out[pos] = '\0';
+    return (int)pos;
+}
+
+static int vyb_dns_encode_name(const char* name, unsigned char* out, size_t outsz) {
+    size_t pos = 0;
+    const char* p = name;
+    size_t total = strlen(name);
+    if (total == 0 || total > 253) return -1;
+    while (*p) {
+        const char* dot = strchr(p, '.');
+        size_t llen = dot ? (size_t)(dot - p) : strlen(p);
+        if (llen == 0 || llen > 63) return -1;
+        if (pos + 1 + llen + 1 > outsz) return -1;
+        out[pos++] = (unsigned char)llen;
+        memcpy(out + pos, p, llen);
+        pos += llen;
+        p += llen;
+        if (*p == '.') p++;
+    }
+    if (pos + 1 > outsz) return -1;
+    out[pos++] = 0;
+    return (int)pos;
+}
+
+static uint32_t vyb_net_random_u32(void) {
+    uint32_t rnd = 0;
+    if (syscall(SYS_getrandom, &rnd, sizeof(rnd), 0) < 0)
+        rnd = (uint32_t)syscall(SYS_getpid) * 2654435761u;
+    return rnd;
+}
+
+static int vyb_dns_query_a(const char* name, const char* ns_ip, int family,
+                           char* out, size_t outsz, int depth) {
+    unsigned char q[512];
+    int qname_len = vyb_dns_encode_name(name, q + 12, sizeof(q) - 16);
+    if (qname_len < 0) return 0;
+    size_t pos = 12 + (size_t)qname_len;
+    q[pos++] = 0; q[pos++] = 1;  // QTYPE=A
+    q[pos++] = 0; q[pos++] = 1;  // QCLASS=IN
+    uint32_t rnd = vyb_net_random_u32();
+    unsigned short id = (unsigned short)(rnd ^ (rnd >> 16));
+    q[0] = (unsigned char)(id >> 8);
+    q[1] = (unsigned char)(id & 0xFF);
+    q[2] = 0x01; q[3] = 0x00;    // RD=1
+    q[4] = 0; q[5] = 1;          // QDCOUNT=1
+    q[6] = q[7] = q[8] = q[9] = q[10] = q[11] = 0;
+
+    struct sockaddr_in sa4;
+    struct sockaddr_in6 sa6;
+    struct sockaddr* sa;
+    socklen_t salen;
+    memset(&sa4, 0, sizeof(sa4));
+    if (family == AF_INET) {
+        unsigned char v4[4];
+        if (!vyb_pton4(ns_ip, v4)) return 0;
+        sa4.sin_family = AF_INET;
+        sa4.sin_port = htons(53);
+        memcpy(&sa4.sin_addr, v4, 4);
+        sa = (struct sockaddr*)&sa4;
+        salen = sizeof(sa4);
+    } else {
+        unsigned char v6[16];
+        if (!vyb_pton6(ns_ip, v6)) return 0;
+        memset(&sa6, 0, sizeof(sa6));
+        sa6.sin6_family = AF_INET6;
+        sa6.sin6_port = htons(53);
+        memcpy(&sa6.sin6_addr, v6, 16);
+        sa = (struct sockaddr*)&sa6;
+        salen = sizeof(sa6);
+    }
+
+    int fd = vyb_raw_socket(family, SOCK_DGRAM, 0);
+    if (fd < 0) return 0;
+    struct timeval tv;
+    tv.tv_sec = 2;
+    tv.tv_usec = 0;
+    vyb_raw_setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    int ok = 0;
+    for (int attempt = 0; attempt < 2 && !ok; ++attempt) {
+        if (vyb_raw_sendto(fd, q, pos, 0, sa, salen) < 0) continue;
+        unsigned char resp[2048];
+        ssize_t n = vyb_raw_recvfrom(fd, resp, sizeof(resp), 0, NULL, NULL);
+        if (n < 12) continue;
+        if ((((unsigned)resp[0] << 8) | resp[1]) != id) continue;
+        unsigned flags = ((unsigned)resp[2] << 8) | resp[3];
+        if (!(flags & 0x8000)) continue;      // not a response
+        if ((flags & 0x000F) != 0) continue;  // rcode error
+        unsigned qd = ((unsigned)resp[4] << 8) | resp[5];
+        unsigned an = ((unsigned)resp[6] << 8) | resp[7];
+        size_t off = 12;
+        int bad = 0;
+        for (unsigned i = 0; i < qd; ++i) {
+            if (vyb_dns_skip_name(resp, (size_t)n, off, &off) != 0 || off + 4 > (size_t)n) { bad = 1; break; }
+            off += 4;
+        }
+        if (bad) continue;
+        char cname[256];
+        cname[0] = '\0';
+        for (unsigned i = 0; i < an; ++i) {
+            if (vyb_dns_skip_name(resp, (size_t)n, off, &off) != 0 || off + 10 > (size_t)n) break;
+            unsigned type = ((unsigned)resp[off] << 8) | resp[off + 1];
+            unsigned cls = ((unsigned)resp[off + 2] << 8) | resp[off + 3];
+            unsigned rdlen = ((unsigned)resp[off + 8] << 8) | resp[off + 9];
+            size_t rdata = off + 10;
+            if (rdata + rdlen > (size_t)n) break;
+            if (type == 1 && cls == 1 && rdlen == 4) {
+                if (vyb_ntop4(resp + rdata, out, outsz)) { ok = 1; break; }
+            } else if (type == 5 && cls == 1 && rdlen > 0 && cname[0] == '\0') {
+                vyb_dns_read_name(resp, (size_t)n, rdata, cname, sizeof(cname));
+            }
+            off = rdata + rdlen;
+        }
+        if (!ok && cname[0] && depth < 3)
+            ok = vyb_dns_query_a(cname, ns_ip, family, out, outsz, depth + 1);
+    }
+    vyb_raw_close(fd);
+    return ok;
+}
+
+// Resolve `host` to a dotted-quad IPv4 address: numeric literal, /etc/hosts,
+// then DNS A records from the nameservers in /etc/resolv.conf.
+static int vyb_resolve_host_ipv4(const char* host, char* out, size_t outsz) {
+    if (!host || !*host || outsz < 16) return 0;
+    size_t hlen = strlen(host);
+    if (hlen > 253) { errno = EINVAL; return 0; }
+    unsigned char v4[4];
+    if (vyb_pton4(host, v4)) return vyb_ntop4(v4, out, outsz) != NULL;
+    if (vyb_hosts_lookup(host, out, outsz)) return 1;
+    vyb_ns_t ns[4];
+    char search[4][128];
+    memset(search, 0, sizeof(search));
+    int nsearch = 0;
+    int nns = vyb_resolv_conf(ns, 4, search, 4, &nsearch);
+    if (nns == 0) { errno = ENOENT; return 0; }
+    int dots = 0;
+    for (const char* p = host; *p; ++p) if (*p == '.') dots++;
+    char cand[6][512];
+    int ncand = 0;
+    if (dots >= 1) snprintf(cand[ncand++], sizeof(cand[0]), "%s", host);
+    for (int i = 0; i < nsearch && i < 4 && ncand < 6; ++i) {
+        if (search[i][0])
+            snprintf(cand[ncand++], sizeof(cand[0]), "%.253s.%.127s", host, search[i]);
+    }
+    if (dots == 0 && ncand < 6) snprintf(cand[ncand++], sizeof(cand[0]), "%s", host);
+    if (ncand == 0) snprintf(cand[ncand++], sizeof(cand[0]), "%s", host);
+    for (int c = 0; c < ncand; ++c)
+        for (int i = 0; i < nns; ++i)
+            if (vyb_dns_query_a(cand[c], ns[i].ip, ns[i].family, out, outsz, 0)) return 1;
+    errno = ENOENT;
+    return 0;
+}
+#endif  // __linux__
 
 // ============================================================================
 // LARGE-BLOCK POOL (__vyb_pool_alloc / __vyb_pool_free)
@@ -2242,7 +2759,7 @@ static int vyb_net_fill_addr(const char* ip, int64_t port, struct sockaddr_stora
         struct sockaddr_in6* a6 = (struct sockaddr_in6*)out;
         a6->sin6_family = AF_INET6;
         a6->sin6_port = p;
-        if (inet_pton(AF_INET6, s, &a6->sin6_addr) != 1) return -1;
+        if (vyb_pton6(s, (unsigned char*)&a6->sin6_addr) != 1) return -1;
         *outlen = (socklen_t)sizeof(struct sockaddr_in6);
         return AF_INET6;
     }
@@ -2251,7 +2768,7 @@ static int vyb_net_fill_addr(const char* ip, int64_t port, struct sockaddr_stora
     a4->sin_port = p;
     if (!s) {
         a4->sin_addr.s_addr = htonl(INADDR_ANY);
-    } else if (inet_pton(AF_INET, s, &a4->sin_addr) != 1) {
+    } else if (vyb_pton4(s, (unsigned char*)&a4->sin_addr) != 1) {
         return -1;
     }
     *outlen = (socklen_t)sizeof(struct sockaddr_in);
@@ -2543,11 +3060,27 @@ VYB_WEAK int64_t __vyb_net_recv_opt(int64_t fd, int64_t maxlen, vyb_file_str* ou
 VYB_WEAK vyb_file_str __vyb_net_resolve(const char* host) {
     vyb_file_str r = { NULL, 0 };
     if (!host || !*host) { vyb_net_err = EINVAL; return r; }
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof(hints));
-    // IPv4-only resolution. Vyb's client sockets open AF_INET, so resolving a
+    // IPv4-only resolution: Vyb's client sockets open AF_INET, so resolving a
     // hostname to an IPv6 literal would hand back an address connect() rejects
     // with EAFNOSUPPORT ("address family not supported"). Prefer/force IPv4.
+#if defined(__linux__)
+    // Numeric literals, /etc/hosts and DNS A records are handled locally
+    // (vyb_resolve_host_ipv4) so the runtime never references the collidable
+    // libc getaddrinfo/freeaddrinfo/inet_pton/inet_ntop symbols (#519 follow-up).
+    char ip[INET6_ADDRSTRLEN] = "";
+    if (vyb_resolve_host_ipv4(host, ip, sizeof(ip))) {
+        char* copy = strdup(ip);
+        if (copy) __vyb_string_register(copy);
+        r.ptr = copy;
+        r.len = copy ? (int64_t)strlen(copy) : 0;
+        if (r.ptr) vyb_net_err = 0;
+    } else {
+        vyb_net_err = (errno ? errno : EINVAL);
+    }
+    return r;
+#else
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
     struct addrinfo* res = NULL;
@@ -2556,7 +3089,7 @@ VYB_WEAK vyb_file_str __vyb_net_resolve(const char* host) {
     char ip[INET6_ADDRSTRLEN] = "";
     const struct sockaddr* sa = res ? res->ai_addr : NULL;
     if (sa && sa->sa_family == AF_INET)
-        inet_ntop(AF_INET, &((const struct sockaddr_in*)sa)->sin_addr, ip, sizeof(ip));
+        vyb_ntop4((const unsigned char*)&((const struct sockaddr_in*)sa)->sin_addr, ip, sizeof(ip));
     if (ip[0]) {
         char* copy = strdup(ip);
         if (copy) __vyb_string_register(copy);
@@ -2568,6 +3101,7 @@ VYB_WEAK vyb_file_str __vyb_net_resolve(const char* host) {
     freeaddrinfo(res);
     if (r.ptr) vyb_net_err = 0;
     return r;
+#endif
 }
 
 // Lossless hostname resolve: returns 1 and writes the resolved address's
@@ -2629,12 +3163,12 @@ VYB_WEAK vyb_file_str __vyb_net_recvfrom(int64_t fd, int64_t maxlen) {
     r.len = (int64_t)n;
     vyb_net_err = 0;
     if (from.ss_family == AF_INET6) {
-        if (inet_ntop(AF_INET6, &((struct sockaddr_in6*)&from)->sin6_addr,
+        if (vyb_ntop6((const unsigned char*)&((struct sockaddr_in6*)&from)->sin6_addr,
                       vyb_net_from_ip, INET6_ADDRSTRLEN))
             vyb_net_from_port = (int)ntohs(((struct sockaddr_in6*)&from)->sin6_port);
         else
             vyb_net_from_port = -1;
-    } else if (inet_ntop(AF_INET, &((struct sockaddr_in*)&from)->sin_addr,
+    } else if (vyb_ntop4((const unsigned char*)&((struct sockaddr_in*)&from)->sin_addr,
                          vyb_net_from_ip, INET6_ADDRSTRLEN)) {
         vyb_net_from_port = (int)ntohs(((struct sockaddr_in*)&from)->sin_port);
     } else {
@@ -5464,12 +5998,12 @@ VYB_WEAK vyb_file_str __vyb_async_recvfrom(int64_t fd, int64_t maxlen) {
             r.len = (int64_t)n;
             vyb_net_err = 0;
             if (from.ss_family == AF_INET6) {
-                if (inet_ntop(AF_INET6, &((struct sockaddr_in6*)&from)->sin6_addr,
+                if (vyb_ntop6((const unsigned char*)&((struct sockaddr_in6*)&from)->sin6_addr,
                               vyb_net_from_ip, INET6_ADDRSTRLEN))
                     vyb_net_from_port = (int)ntohs(((struct sockaddr_in6*)&from)->sin6_port);
                 else
                     vyb_net_from_port = -1;
-            } else if (inet_ntop(AF_INET, &((struct sockaddr_in*)&from)->sin_addr,
+            } else if (vyb_ntop4((const unsigned char*)&((struct sockaddr_in*)&from)->sin_addr,
                                  vyb_net_from_ip, INET6_ADDRSTRLEN)) {
                 vyb_net_from_port = (int)ntohs(((struct sockaddr_in*)&from)->sin_port);
             } else {
