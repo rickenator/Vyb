@@ -133,6 +133,171 @@ VYB
     fi
 }
 
+# Build a standalone program from $2, run it from directory $3, and require
+# exit 0 with $4 present as a complete stdout line. Records a JSON entry under
+# name $1.
+aot_build_run_ok() {
+    local name=$1 src=$2 dir=$3 marker=$4
+    local bin="$dir/$name"
+    if ! VYB_STDLIB="$PWD/stdlib" build/vyb "$src" --build "$bin" -O2 > /dev/null 2>&1; then
+        echo "✗ Build failed: $name"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+        JENTRIES+=("\"$name\": {\"pass\":false, \"note\":\"build failed\"}")
+        return 1
+    fi
+    local out rc
+    out=$(cd "$dir" && ulimit -c 0 && "$bin" 2>&1)
+    rc=$?
+    if [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -qx "$marker"; then
+        echo "✓ Pass: $name (exit $rc)"
+        TESTS_PASSED=$((TESTS_PASSED + 1))
+        JENTRIES+=("\"$name\": {\"pass\":true}")
+        return 0
+    else
+        echo "✗ Fail: $name (expected exit 0 and '$marker', got exit $rc, output: $out)"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+        JENTRIES+=("\"$name\": {\"pass\":false, \"exit\":$rc}")
+        return 1
+    fi
+}
+
+# #519 follow-up, file primitives: the same interposition class as fs::mkdir,
+# for pread/pwrite. The program defines bare Vyb `pread`/`pwrite` wrappers that
+# return sentinel failures; the runtime reaches the kernel through
+# vyb_raw_pread/vyb_raw_pwrite, so io read_at/write_at see the real file data.
+aot_pread_pwrite_no_interpose() {
+    local work
+    work=$(mktemp -d)
+    cat > "$work/file.vyb" <<'VYB'
+import io::{open, open_write, write_str, read_at, write_at, close, FileFlag}
+
+share(all)
+pread(a<Int>, b<Int>, c<Int>, d<Int>)<Int> -> { return -101 }
+share(all)
+pwrite(a<Int>, b<Int>, c<Int>, d<Int>)<Int> -> { return -102 }
+
+main()<Int> -> {
+    path<String> = "probe.bin"
+    match (open_write(path)) {
+        w -> {
+            n<Int> = write_str(w, "hello vyb") else -1
+            if (n != 9) { close(w); return 1 }
+            close(w)
+        }
+        ? -> { return 2 }
+    }
+    match (open(path, FileFlag::RDWR)) {
+        f -> {
+            s<String> = read_at(f, 0, 5) else "ERR"
+            if (s != "hello") { close(f); return 3 }
+            v<Vec<UInt8>> = Vec()
+            v.push(65 as UInt8)
+            v.push(66 as UInt8)
+            n2<Int> = write_at(f, 1, v) else -1
+            if (n2 != 2) { close(f); return 4 }
+            check<String> = read_at(f, 0, 100) else "ERR"
+            if (check != "hABlo vyb") { close(f); return 5 }
+            close(f)
+        }
+        ? -> { return 6 }
+    }
+    println("interpose-file-ok")
+    return 0
+}
+VYB
+    echo "Testing (aot/pread-pwrite-interpose): #519 follow-up"
+    aot_build_run_ok "aot_pread_pwrite_no_interpose" "$work/file.vyb" "$work" "interpose-file-ok"
+    local r=$?
+    rm -rf "$work"
+    return $r
+}
+
+# #519 follow-up, socket surface: a standalone program defining bare Vyb
+# `socket`/`listen`/`accept`/`connect`/`send`/`recv`/`sendto`/`recvfrom`/
+# `setsockopt`/`getsockopt`/`getsockname`/`poll` wrappers must still be able to
+# open, bind, listen, connect, accept, send/receive over a TCP loopback pair and
+# send/receive a UDP datagram.
+aot_socket_no_interpose() {
+    local work
+    work=$(mktemp -d)
+    cat > "$work/net.vyb" <<'VYB'
+import network
+
+share(all)
+socket(a<Int>, b<Int>, c<Int>)<Int> -> { return -201 }
+share(all)
+listen(a<Int>, b<Int>)<Int> -> { return -203 }
+share(all)
+accept(a<Int>, b<Int>, c<Int>)<Int> -> { return -204 }
+share(all)
+connect(a<Int>, b<Int>, c<Int>)<Int> -> { return -205 }
+share(all)
+send(a<Int>, b<Int>, c<Int>, d<Int>)<Int> -> { return -206 }
+share(all)
+recv(a<Int>, b<Int>, c<Int>, d<Int>)<Int> -> { return -207 }
+share(all)
+sendto(a<Int>, b<Int>, c<Int>, d<Int>)<Int> -> { return -208 }
+share(all)
+recvfrom(a<Int>, b<Int>, c<Int>, d<Int>)<Int> -> { return -209 }
+share(all)
+setsockopt(a<Int>, b<Int>, c<Int>, d<Int>, e<Int>)<Int> -> { return -210 }
+share(all)
+getsockopt(a<Int>, b<Int>, c<Int>, d<Int>, e<Int>)<Int> -> { return -211 }
+share(all)
+getsockname(a<Int>, b<Int>, c<Int>)<Int> -> { return -212 }
+share(all)
+poll(a<Int>, b<Int>, c<Int>)<Int> -> { return -213 }
+
+main()<Int> -> {
+    match (tcp_listen("127.0.0.1", 0, 4)) {
+        l -> {
+            port<Int> = l.local_port()
+            if (port <= 0) { l.close(); return 1 }
+            cli<Int> = socket_open(Socket::AF_INET, Socket::SOCK_STREAM, 0) else -1
+            if (cli < 0) { l.close(); return 2 }
+            if (!(socket_set_timeout(cli, 2000) else false)) { socket_close(cli); l.close(); return 3 }
+            if (!(socket_connect(cli, "127.0.0.1", port) else false)) { socket_close(cli); l.close(); return 4 }
+            conn<Int> = socket_accept(l.fd) else -1
+            if (conn < 0) { socket_close(cli); l.close(); return 5 }
+            n<Int> = socket_send(cli, "ping") else -1
+            if (n != 4) { socket_close(conn); socket_close(cli); l.close(); return 6 }
+            got<String> = socket_recv(conn, 4) else ""
+            if (got != "ping") { socket_close(conn); socket_close(cli); l.close(); return 7 }
+            socket_close(conn)
+            socket_close(cli)
+            l.close()
+        }
+        ? -> { return 8 }
+    }
+    match (udp_bind("127.0.0.1", 0)) {
+        s -> {
+            sp<Int> = s.local_port()
+            if (sp <= 0) { s.close(); return 9 }
+            match (udp_bind("127.0.0.1", 0)) {
+                c -> {
+                    n2<Int> = udp_send_to(c, "127.0.0.1", sp, "dgram") else -1
+                    if (n2 != 5) { c.close(); s.close(); return 10 }
+                    got2<String> = udp_recv_from(s, 16) else ""
+                    if (got2 != "dgram") { c.close(); s.close(); return 11 }
+                    c.close()
+                    s.close()
+                }
+                ? -> { s.close(); return 12 }
+            }
+        }
+        ? -> { return 13 }
+    }
+    println("interpose-net-ok")
+    return 0
+}
+VYB
+    echo "Testing (aot/socket-interpose): #519 follow-up"
+    aot_build_run_ok "aot_socket_no_interpose" "$work/net.vyb" "$work" "interpose-net-ok"
+    local r=$?
+    rm -rf "$work"
+    return $r
+}
+
 echo "Running compilation tests..."
 echo
 
@@ -162,6 +327,8 @@ native_aspect test/aspect/test_receiver_bare_self_basic.vyb
 echo "Running AOT symbol-interposition regressions..."
 echo
 aot_mkdir_no_interpose
+aot_pread_pwrite_no_interpose
+aot_socket_no_interpose
 
 echo
 echo "=========================================="

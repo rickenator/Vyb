@@ -179,17 +179,21 @@ void vyb_strq_push(void* p) {
 }
 
 // ============================================================================
-// RAW-IO HELPERS (avoid libc symbol interposition)
+// RAW-SYSCALL HELPERS (avoid libc symbol interposition)
 // ============================================================================
 // Vyb free functions are exported under their bare LLVM symbol name, so a
 // stdlib function such as `open`/`close`/`mkdir` collides with the same-named
 // POSIX C-library symbol when the runtime C is co-linked into a standalone
 // executable: the runtime's call to `open()`/`mkdir()` then binds to the Vyb
-// function and recurses forever (#519). Route every libc file primitive
-// through raw syscalls (Linux) so the runtime never references the colliding
-// `open`/`close`/`read`/`write`/`mkdir` symbols directly. On non-Linux
-// platforms we fall back to the libc calls, which still works where the
-// collision does not occur.
+// function and recurses forever (#519). Route every libc file and socket
+// primitive through raw syscalls (Linux) so the runtime never references the
+// colliding `open`/`close`/`read`/`write`/`mkdir`/`pread`/`pwrite`/`socket`/
+// `bind`/`listen`/`accept`/`connect`/`send`/`recv`/... symbols directly. On
+// non-Linux platforms we fall back to the libc calls, which still works where
+// the collision does not occur. Non-syscall libc helpers used by the socket
+// layer (getaddrinfo/freeaddrinfo, inet_pton/inet_ntop) still resolve through
+// libc by name, so a bare Vyb function with one of those names can still
+// interpose on them.
 #if defined(__linux__)
 #include <sys/syscall.h>
 static int vyb_raw_open(const char* path, int flags, unsigned mode) {
@@ -207,6 +211,69 @@ static ssize_t vyb_raw_write(int fd, const void* buf, size_t count) {
 static int vyb_raw_mkdir(const char* path, unsigned mode) {
     return (int)syscall(SYS_mkdirat, AT_FDCWD, path, mode);
 }
+static ssize_t vyb_raw_pread(int fd, void* buf, size_t count, off_t off) {
+    return syscall(SYS_pread64, fd, buf, count, (long)off);
+}
+static ssize_t vyb_raw_pwrite(int fd, const void* buf, size_t count, off_t off) {
+    return syscall(SYS_pwrite64, fd, buf, count, (long)off);
+}
+static int vyb_raw_pipe2(int fds[2], int flags) {
+    return (int)syscall(SYS_pipe2, fds, flags);
+}
+static int vyb_raw_fcntl(int fd, int cmd, long arg) {
+    return (int)syscall(SYS_fcntl, fd, cmd, arg);
+}
+static int vyb_raw_ioctl(int fd, unsigned long req, void* arg) {
+    return (int)syscall(SYS_ioctl, fd, req, (long)arg);
+}
+static int vyb_raw_isatty(int fd) {
+    struct termios t;
+    return vyb_raw_ioctl(fd, TCGETS, &t) == 0 ? 1 : 0;
+}
+static int vyb_raw_poll(struct pollfd* fds, nfds_t n, int timeout) {
+    return (int)syscall(SYS_poll, fds, n, timeout);
+}
+static int vyb_raw_socket(int domain, int type, int protocol) {
+    return (int)syscall(SYS_socket, domain, type, protocol);
+}
+static int vyb_raw_bind(int fd, const struct sockaddr* addr, socklen_t len) {
+    return (int)syscall(SYS_bind, fd, addr, len);
+}
+static int vyb_raw_listen(int fd, int backlog) {
+    return (int)syscall(SYS_listen, fd, backlog);
+}
+static int vyb_raw_accept(int fd, struct sockaddr* addr, socklen_t* len) {
+    return (int)syscall(SYS_accept, fd, addr, len);
+}
+static int vyb_raw_connect(int fd, const struct sockaddr* addr, socklen_t len) {
+    return (int)syscall(SYS_connect, fd, addr, len);
+}
+static ssize_t vyb_raw_send(int fd, const void* buf, size_t len, int flags) {
+    return syscall(SYS_sendto, fd, buf, len, flags, NULL, 0);
+}
+static ssize_t vyb_raw_recv(int fd, void* buf, size_t len, int flags) {
+    return syscall(SYS_recvfrom, fd, buf, len, flags, NULL, NULL);
+}
+static ssize_t vyb_raw_sendto(int fd, const void* buf, size_t len, int flags,
+                              const struct sockaddr* addr, socklen_t addrlen) {
+    return syscall(SYS_sendto, fd, buf, len, flags, addr, addrlen);
+}
+static ssize_t vyb_raw_recvfrom(int fd, void* buf, size_t len, int flags,
+                                struct sockaddr* addr, socklen_t* addrlen) {
+    return syscall(SYS_recvfrom, fd, buf, len, flags, addr, addrlen);
+}
+static ssize_t vyb_raw_sendmsg(int fd, const struct msghdr* msg, int flags) {
+    return syscall(SYS_sendmsg, fd, msg, flags);
+}
+static int vyb_raw_setsockopt(int fd, int level, int optname, const void* val, socklen_t len) {
+    return (int)syscall(SYS_setsockopt, fd, level, optname, val, len);
+}
+static int vyb_raw_getsockopt(int fd, int level, int optname, void* val, socklen_t* len) {
+    return (int)syscall(SYS_getsockopt, fd, level, optname, val, len);
+}
+static int vyb_raw_getsockname(int fd, struct sockaddr* addr, socklen_t* len) {
+    return (int)syscall(SYS_getsockname, fd, addr, len);
+}
 #else
 static int vyb_raw_open(const char* path, int flags, unsigned mode) {
     return open(path, flags, mode);
@@ -222,6 +289,68 @@ static ssize_t vyb_raw_write(int fd, const void* buf, size_t count) {
 }
 static int vyb_raw_mkdir(const char* path, unsigned mode) {
     return mkdir(path, mode);
+}
+static ssize_t vyb_raw_pread(int fd, void* buf, size_t count, off_t off) {
+    return pread(fd, buf, count, off);
+}
+static ssize_t vyb_raw_pwrite(int fd, const void* buf, size_t count, off_t off) {
+    return pwrite(fd, buf, count, off);
+}
+static int vyb_raw_pipe2(int fds[2], int flags) {
+    return pipe2(fds, flags);
+}
+static int vyb_raw_fcntl(int fd, int cmd, long arg) {
+    return fcntl(fd, cmd, arg);
+}
+static int vyb_raw_ioctl(int fd, unsigned long req, void* arg) {
+    return ioctl(fd, req, arg);
+}
+static int vyb_raw_isatty(int fd) {
+    return isatty(fd);
+}
+static int vyb_raw_poll(struct pollfd* fds, nfds_t n, int timeout) {
+    return poll(fds, n, timeout);
+}
+static int vyb_raw_socket(int domain, int type, int protocol) {
+    return socket(domain, type, protocol);
+}
+static int vyb_raw_bind(int fd, const struct sockaddr* addr, socklen_t len) {
+    return bind(fd, addr, len);
+}
+static int vyb_raw_listen(int fd, int backlog) {
+    return listen(fd, backlog);
+}
+static int vyb_raw_accept(int fd, struct sockaddr* addr, socklen_t* len) {
+    return accept(fd, addr, len);
+}
+static int vyb_raw_connect(int fd, const struct sockaddr* addr, socklen_t len) {
+    return connect(fd, addr, len);
+}
+static ssize_t vyb_raw_send(int fd, const void* buf, size_t len, int flags) {
+    return send(fd, buf, len, flags);
+}
+static ssize_t vyb_raw_recv(int fd, void* buf, size_t len, int flags) {
+    return recv(fd, buf, len, flags);
+}
+static ssize_t vyb_raw_sendto(int fd, const void* buf, size_t len, int flags,
+                              const struct sockaddr* addr, socklen_t addrlen) {
+    return sendto(fd, buf, len, flags, addr, addrlen);
+}
+static ssize_t vyb_raw_recvfrom(int fd, void* buf, size_t len, int flags,
+                                struct sockaddr* addr, socklen_t* addrlen) {
+    return recvfrom(fd, buf, len, flags, addr, addrlen);
+}
+static ssize_t vyb_raw_sendmsg(int fd, const struct msghdr* msg, int flags) {
+    return sendmsg(fd, msg, flags);
+}
+static int vyb_raw_setsockopt(int fd, int level, int optname, const void* val, socklen_t len) {
+    return setsockopt(fd, level, optname, val, len);
+}
+static int vyb_raw_getsockopt(int fd, int level, int optname, void* val, socklen_t* len) {
+    return getsockopt(fd, level, optname, val, len);
+}
+static int vyb_raw_getsockname(int fd, struct sockaddr* addr, socklen_t* len) {
+    return getsockname(fd, addr, len);
 }
 #endif
 
@@ -1248,7 +1377,7 @@ VYB_WEAK int64_t __vyb_file_write_at(int64_t fd, int64_t off, const char* data, 
     const char* p = data;
     int64_t left = len;
     while (left > 0) {
-        ssize_t n = pwrite((int)fd, p, (size_t)left, (off_t)(off + (len - left)));
+        ssize_t n = vyb_raw_pwrite((int)fd, p, (size_t)left, (off_t)(off + (len - left)));
         if (n > 0) { p += n; left -= n; }
         else if (n == 0) break;
         else { vyb_file_err = errno; return -1; }
@@ -1649,7 +1778,7 @@ VYB_WEAK int64_t __vyb_file_read_at(int64_t fd, int64_t off, int64_t maxlen, vyb
     if (off < 0 || maxlen < 0) { vyb_file_err = EINVAL; return 0; }
     char* buf = (char*)malloc((size_t)maxlen + 1);
     if (!buf) { vyb_file_err = errno; return 0; }
-    ssize_t n = pread((int)fd, buf, (size_t)maxlen, (off_t)off);
+    ssize_t n = vyb_raw_pread((int)fd, buf, (size_t)maxlen, (off_t)off);
     if (n < 0) { vyb_file_err = errno; free(buf); return 0; }
     buf[n] = '\0';
     // Owned heap buffer: register with refcount 1 -- the first transfer hands
@@ -1715,7 +1844,7 @@ VYB_WEAK int64_t __vyb_io_read_bytes_at(int64_t fd, int64_t off, int64_t maxlen,
     if (off < 0 || maxlen < 0) { vyb_file_err = EINVAL; return 0; }
     char* buf = (char*)__vyb_pool_alloc((size_t)maxlen + 1);
     if (!buf) { vyb_file_err = errno; return 0; }
-    ssize_t n = pread((int)fd, buf, (size_t)maxlen, (off_t)off);
+    ssize_t n = vyb_raw_pread((int)fd, buf, (size_t)maxlen, (off_t)off);
     if (n < 0) { vyb_file_err = errno; __vyb_pool_free(buf); return 0; }
     out->ptr = buf;
     out->size = (int64_t)n;
@@ -1785,7 +1914,7 @@ VYB_WEAK vyb_file_str __vyb_stdin_read_line(void) {
 
 // 1 if stdin is an interactive terminal (a TTY), 0 if it is a pipe/redirect.
 VYB_WEAK int64_t __vyb_stdin_isatty(void) {
-    return isatty(STDIN_FILENO) ? 1 : 0;
+    return vyb_raw_isatty(STDIN_FILENO) ? 1 : 0;
 }
 
 static struct termios vyb_saved_termios;
@@ -1795,7 +1924,7 @@ static int vyb_raw_active = 0;
 // interactive browser can read keypresses directly. Returns 0 on success, -1 if
 // stdin is not a TTY or the termios call fails.
 VYB_WEAK int64_t __vyb_stdin_raw_enable(void) {
-    if (!isatty(STDIN_FILENO)) return -1;
+    if (!vyb_raw_isatty(STDIN_FILENO)) return -1;
     struct termios t;
     if (tcgetattr(STDIN_FILENO, &t) != 0) return -1;
     if (!vyb_raw_active) vyb_saved_termios = t;
@@ -1839,12 +1968,12 @@ VYB_WEAK int64_t __vyb_stderr_flush(void) { return fflush(stderr) == 0 ? 0 : -1;
 // Terminal dimensions via ioctl(TIOCGWINSZ); fall back to 80x24 when unavailable.
 VYB_WEAK int64_t __vyb_term_cols(void) {
     struct winsize w;
-    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &w) == 0 && w.ws_col > 0) return (int64_t)w.ws_col;
+    if (vyb_raw_ioctl(STDOUT_FILENO, TIOCGWINSZ, &w) == 0 && w.ws_col > 0) return (int64_t)w.ws_col;
     return 80;
 }
 VYB_WEAK int64_t __vyb_term_rows(void) {
     struct winsize w;
-    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &w) == 0 && w.ws_row > 0) return (int64_t)w.ws_row;
+    if (vyb_raw_ioctl(STDOUT_FILENO, TIOCGWINSZ, &w) == 0 && w.ws_row > 0) return (int64_t)w.ws_row;
     return 24;
 }
 
@@ -1931,7 +2060,7 @@ static int64_t curses_add_utf8(WINDOW* w, const char* s, int64_t len) {
 VYB_WEAK int64_t __vyb_curses_init(void) {
     if (vyb_curses_active) return 0;
     // ncurses needs a real terminal; refuse to run with redirected stdio.
-    if (!isatty(STDOUT_FILENO)) return -1;
+    if (!vyb_raw_isatty(STDOUT_FILENO)) return -1;
     // Enable the user's locale (usually UTF-8) so wide/box glyphs decode.
     setlocale(LC_ALL, "");
     if (initscr() == NULL) return -1;
@@ -2130,7 +2259,7 @@ static int vyb_net_fill_addr(const char* ip, int64_t port, struct sockaddr_stora
 }
 
 VYB_WEAK int64_t __vyb_net_open(int64_t domain, int64_t t, int64_t protocol) {
-    int fd = socket((int)domain, (int)t, (int)protocol);
+    int fd = vyb_raw_socket((int)domain, (int)t, (int)protocol);
     vyb_net_err = (fd < 0) ? errno : 0;
     return (int64_t)fd;
 }
@@ -2152,14 +2281,14 @@ VYB_WEAK int64_t __vyb_net_bind(int64_t fd, const char* ip, int64_t port) {
     // turn a bindable port into a failure, so the result is deliberately ignored
     // and `vyb_net_err` still reports what `bind` did.
     int reuse = 1;
-    (void)setsockopt((int)fd, SOL_SOCKET, SO_REUSEADDR, &reuse, (socklen_t)sizeof(reuse));
-    int r = bind((int)fd, (struct sockaddr*)&addr, alen);
+    (void)vyb_raw_setsockopt((int)fd, SOL_SOCKET, SO_REUSEADDR, &reuse, (socklen_t)sizeof(reuse));
+    int r = vyb_raw_bind((int)fd, (struct sockaddr*)&addr, alen);
     vyb_net_err = (r < 0) ? errno : 0;
     return (int64_t)r;
 }
 
 VYB_WEAK int64_t __vyb_net_listen(int64_t fd, int64_t backlog) {
-    int r = listen((int)fd, (int)backlog);
+    int r = vyb_raw_listen((int)fd, (int)backlog);
     vyb_net_err = (r < 0) ? errno : 0;
     return (int64_t)r;
 }
@@ -2167,7 +2296,7 @@ VYB_WEAK int64_t __vyb_net_listen(int64_t fd, int64_t backlog) {
 VYB_WEAK int64_t __vyb_net_accept(int64_t fd) {
     struct sockaddr_storage addr;
     socklen_t len = (socklen_t)sizeof(addr);
-    int c = accept((int)fd, (struct sockaddr*)&addr, &len);
+    int c = vyb_raw_accept((int)fd, (struct sockaddr*)&addr, &len);
     vyb_net_err = (c < 0) ? errno : 0;
     return (int64_t)c;
 }
@@ -2175,7 +2304,7 @@ VYB_WEAK int64_t __vyb_net_accept(int64_t fd) {
 VYB_WEAK int64_t __vyb_net_connect(int64_t fd, const char* ip, int64_t port) {
     struct sockaddr_storage addr; socklen_t alen;
     if (vyb_net_fill_addr(ip, port, &addr, &alen) < 0) { vyb_net_err = EINVAL; return -1; }
-    int r = connect((int)fd, (struct sockaddr*)&addr, alen);
+    int r = vyb_raw_connect((int)fd, (struct sockaddr*)&addr, alen);
     vyb_net_err = (r < 0) ? errno : 0;
     return (int64_t)r;
 }
@@ -2187,14 +2316,14 @@ VYB_WEAK int64_t __vyb_net_set_timeout(int64_t fd, int64_t ms) {
     struct timeval tv;
     tv.tv_sec = ms / 1000;
     tv.tv_usec = (ms % 1000) * 1000;
-    int r1 = setsockopt((int)fd, SOL_SOCKET, SO_RCVTIMEO, &tv, (socklen_t)sizeof(tv));
-    int r2 = setsockopt((int)fd, SOL_SOCKET, SO_SNDTIMEO, &tv, (socklen_t)sizeof(tv));
+    int r1 = vyb_raw_setsockopt((int)fd, SOL_SOCKET, SO_RCVTIMEO, &tv, (socklen_t)sizeof(tv));
+    int r2 = vyb_raw_setsockopt((int)fd, SOL_SOCKET, SO_SNDTIMEO, &tv, (socklen_t)sizeof(tv));
     vyb_net_err = (r1 != 0 || r2 != 0) ? errno : 0;
     return (r1 != 0 || r2 != 0) ? -1 : 0;
 }
 
 VYB_WEAK int64_t __vyb_net_send(int64_t fd, const char* data, int64_t len) {
-    ssize_t n = send((int)fd, data, (size_t)len, 0);
+    ssize_t n = vyb_raw_send((int)fd, data, (size_t)len, 0);
     vyb_net_err = (n < 0) ? errno : 0;
     return (int64_t)n;
 }
@@ -2206,7 +2335,7 @@ VYB_WEAK vyb_file_str __vyb_net_recv(int64_t fd, int64_t maxlen) {
     if (maxlen <= 0) maxlen = 4096;
     char* buf = (char*)malloc((size_t)maxlen);
     if (!buf) { vyb_net_err = errno; return r; }
-    ssize_t n = recv((int)fd, buf, (size_t)maxlen, 0);
+    ssize_t n = vyb_raw_recv((int)fd, buf, (size_t)maxlen, 0);
     if (n < 0) { vyb_net_err = errno; free(buf); return r; }
     // Owned heap buffer: register with refcount 1 -- the first transfer hands
     // this reference to the caller's String, and the binding's release frees it.
@@ -2239,7 +2368,7 @@ VYB_WEAK int64_t __vyb_net_send_bytes(int64_t fd, const char* data, int64_t size
     if (off < 0 || len < 0 || size < 0 || off > size || len > size - off) { vyb_net_err = EINVAL; return -1; }
     int64_t sent = 0;
     while (sent < len) {
-        ssize_t n = send((int)fd, data + off + sent, (size_t)(len - sent), VYB_NET_NOSIG);
+        ssize_t n = vyb_raw_send((int)fd, data + off + sent, (size_t)(len - sent), VYB_NET_NOSIG);
         if (n < 0) {
             if (errno == EINTR) continue;
             vyb_net_err = errno;
@@ -2265,7 +2394,7 @@ VYB_WEAK int64_t __vyb_net_recv_bytes(int64_t fd, int64_t n, int64_t exact, vyb_
     if (!buf) { vyb_net_err = errno; return 0; }
     int64_t got = 0;
     while (got < n) {
-        ssize_t k = recv((int)fd, buf + got, (size_t)(n - got), 0);
+        ssize_t k = vyb_raw_recv((int)fd, buf + got, (size_t)(n - got), 0);
         if (k < 0) {
             if (errno == EINTR) continue;
             vyb_net_err = errno; __vyb_pool_free(buf); return 0;
@@ -2337,7 +2466,7 @@ VYB_WEAK int64_t __vyb_net_exchange_bytes(int64_t fd, const char* data, int64_t 
             }
             struct msghdr mh; memset(&mh, 0, sizeof(mh));
             mh.msg_iov = iov; mh.msg_iovlen = cnt;
-            ssize_t k = sendmsg((int)fd, &mh, MSG_DONTWAIT | VYB_NET_NOSIG);
+            ssize_t k = vyb_raw_sendmsg((int)fd, &mh, MSG_DONTWAIT | VYB_NET_NOSIG);
             if (k > 0) { sent += (int64_t)k; progress = 1; }
             else if (k < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
                 vyb_net_err = errno; __vyb_pool_free(rbuf); return 0;
@@ -2345,8 +2474,8 @@ VYB_WEAK int64_t __vyb_net_exchange_bytes(int64_t fd, const char* data, int64_t 
         }
         if (rlen < 0 || got < 8 + rlen) {
             ssize_t k;
-            if (got < 8) k = recv((int)fd, rhdr + got, (size_t)(8 - got), MSG_DONTWAIT);
-            else k = recv((int)fd, rbuf + (got - 8), (size_t)(rlen - (got - 8)), MSG_DONTWAIT);
+            if (got < 8) k = vyb_raw_recv((int)fd, rhdr + got, (size_t)(8 - got), MSG_DONTWAIT);
+            else k = vyb_raw_recv((int)fd, rbuf + (got - 8), (size_t)(rlen - (got - 8)), MSG_DONTWAIT);
             if (k > 0) {
                 got += (int64_t)k; progress = 1;
                 if (rlen < 0 && got == 8) {
@@ -2372,7 +2501,7 @@ VYB_WEAK int64_t __vyb_net_exchange_bytes(int64_t fd, const char* data, int64_t 
         pfd.fd = (int)fd;
         pfd.events = (short)(POLLIN | (sent < stotal ? POLLOUT : 0));
         pfd.revents = 0;
-        if (poll(&pfd, 1, 1000) < 0 && errno != EINTR) { vyb_net_err = errno; __vyb_pool_free(rbuf); return 0; }
+        if (vyb_raw_poll(&pfd, 1, 1000) < 0 && errno != EINTR) { vyb_net_err = errno; __vyb_pool_free(rbuf); return 0; }
     }
     out->ptr = rbuf;
     out->size = rlen;
@@ -2386,7 +2515,7 @@ VYB_WEAK int64_t __vyb_net_exchange_bytes(int64_t fd, const char* data, int64_t 
 VYB_WEAK int64_t __vyb_net_local_port(int64_t fd) {
     struct sockaddr_storage addr;
     socklen_t len = (socklen_t)sizeof(addr);
-    if (getsockname((int)fd, (struct sockaddr*)&addr, &len) != 0) {
+    if (vyb_raw_getsockname((int)fd, (struct sockaddr*)&addr, &len) != 0) {
         vyb_net_err = errno;
         return -1;
     }
@@ -2476,7 +2605,7 @@ VYB_WEAK int64_t __vyb_net_sendto(int64_t fd, const char* data, int64_t len,
                                   const char* ip, int64_t port) {
     struct sockaddr_storage addr; socklen_t alen;
     if (vyb_net_fill_addr(ip, port, &addr, &alen) < 0) { vyb_net_err = EINVAL; return -1; }
-    ssize_t n = sendto((int)fd, data, (size_t)len, 0,
+    ssize_t n = vyb_raw_sendto((int)fd, data, (size_t)len, 0,
                        (struct sockaddr*)&addr, alen);
     vyb_net_err = (n < 0) ? errno : 0;
     return (int64_t)n;
@@ -2492,7 +2621,7 @@ VYB_WEAK vyb_file_str __vyb_net_recvfrom(int64_t fd, int64_t maxlen) {
     if (!buf) { vyb_net_err = errno; return r; }
     struct sockaddr_storage from;
     socklen_t flen = (socklen_t)sizeof(from);
-    ssize_t n = recvfrom((int)fd, buf, (size_t)maxlen, 0,
+    ssize_t n = vyb_raw_recvfrom((int)fd, buf, (size_t)maxlen, 0,
                          (struct sockaddr*)&from, &flen);
     if (n < 0) { vyb_net_err = errno; free(buf); return r; }
     __vyb_string_register(buf);
@@ -5065,7 +5194,7 @@ static vyb_async_iowait* g_iowait = NULL;
 
 static void async_selfpipe_ensure(void) {
     if (g_selfpipe[0] < 0) {
-        if (pipe2(g_selfpipe, O_NONBLOCK) != 0) g_selfpipe[0] = g_selfpipe[1] = -1;
+        if (vyb_raw_pipe2(g_selfpipe, O_NONBLOCK) != 0) g_selfpipe[0] = g_selfpipe[1] = -1;
     }
 }
 
@@ -5108,7 +5237,7 @@ static void* async_pump_main(void* arg) {
         }
         pthread_mutex_unlock(&g_async_lock);
 
-        int pr = poll(pfds, (nfds_t)n, -1);
+        int pr = vyb_raw_poll(pfds, (nfds_t)n, -1);
 
         pthread_mutex_lock(&g_async_lock);
         if (pr > 0 && (pfds[0].revents & (POLLIN | POLLERR | POLLHUP))) {
@@ -5178,7 +5307,7 @@ VYB_WEAK int64_t __vyb_async_io_wait(int64_t fd, int64_t write) {
     if (!tls_cur) {
         struct pollfd p;
         p.fd = (int)fd; p.events = write ? POLLOUT : POLLIN; p.revents = 0;
-        poll(&p, 1, -1);
+        vyb_raw_poll(&p, 1, -1);
         return 0;
     }
     vyb_async_task* self = tls_cur;
@@ -5188,9 +5317,9 @@ VYB_WEAK int64_t __vyb_async_io_wait(int64_t fd, int64_t write) {
 }
 
 static int vyb_net_set_nonblock(int fd) {
-    int fl = fcntl(fd, F_GETFL, 0);
+    int fl = vyb_raw_fcntl(fd, F_GETFL, 0);
     if (fl < 0) return -1;
-    return fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    return vyb_raw_fcntl(fd, F_SETFL, fl | O_NONBLOCK);
 }
 
 // Non-blocking accept on a listening socket, suspending the fiber until a
@@ -5200,7 +5329,7 @@ VYB_WEAK int64_t __vyb_async_accept(int64_t fd) {
     for (;;) {
         struct sockaddr_in addr;
         socklen_t len = (socklen_t)sizeof(addr);
-        int c = accept((int)fd, (struct sockaddr*)&addr, &len);
+        int c = vyb_raw_accept((int)fd, (struct sockaddr*)&addr, &len);
         if (c >= 0) { vyb_net_err = 0; return (int64_t)c; }
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -5221,7 +5350,7 @@ VYB_WEAK vyb_file_str __vyb_async_recv(int64_t fd, int64_t maxlen) {
     char* buf = (char*)malloc((size_t)maxlen);
     if (!buf) { vyb_net_err = errno; return r; }
     for (;;) {
-        ssize_t n = recv((int)fd, buf, (size_t)maxlen, 0);
+        ssize_t n = vyb_raw_recv((int)fd, buf, (size_t)maxlen, 0);
         if (n > 0) { __vyb_string_register(buf); r.ptr = buf; r.len = (int64_t)n; vyb_net_err = 0; return r; }
         if (n == 0) { free(buf); return r; }   // EOF
         if (errno == EINTR) continue;
@@ -5254,7 +5383,7 @@ VYB_WEAK int64_t __vyb_async_send(int64_t fd, const char* data, int64_t len) {
     vyb_net_set_nonblock((int)fd);
     size_t off = 0;
     while (off < (size_t)len) {
-        ssize_t n = send((int)fd, data + off, (size_t)(len - off), 0);
+        ssize_t n = vyb_raw_send((int)fd, data + off, (size_t)(len - off), 0);
         if (n > 0) { off += (size_t)n; continue; }
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -5277,13 +5406,13 @@ VYB_WEAK int64_t __vyb_async_connect(int64_t fd, const char* ip, int64_t port) {
     vyb_net_set_nonblock((int)fd);
     struct sockaddr_storage addr; socklen_t alen;
     if (vyb_net_fill_addr(ip, port, &addr, &alen) < 0) { vyb_net_err = EINVAL; return -1; }
-    int r = connect((int)fd, (struct sockaddr*)&addr, alen);
+    int r = vyb_raw_connect((int)fd, (struct sockaddr*)&addr, alen);
     if (r == 0) { vyb_net_err = 0; return 0; }
     if (errno == EINPROGRESS) {
         if (__vyb_async_io_wait(fd, 1) < 0) { vyb_net_err = EIO; return -1; }
         int soerr = 0;
         socklen_t sl = (socklen_t)sizeof(soerr);
-        if (getsockopt((int)fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) < 0) {
+        if (vyb_raw_getsockopt((int)fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) < 0) {
             vyb_net_err = errno;
             return -1;
         }
@@ -5303,7 +5432,7 @@ VYB_WEAK int64_t __vyb_async_sendto(int64_t fd, const char* data, int64_t len,
     if (vyb_net_fill_addr(ip, port, &addr, &alen) < 0) { vyb_net_err = EINVAL; return -1; }
     vyb_net_set_nonblock((int)fd);
     for (;;) {
-        ssize_t n = sendto((int)fd, data, (size_t)len, 0,
+        ssize_t n = vyb_raw_sendto((int)fd, data, (size_t)len, 0,
                            (struct sockaddr*)&addr, alen);
         if (n >= 0) { vyb_net_err = 0; return (int64_t)n; }
         if (errno == EINTR) continue;
@@ -5327,7 +5456,7 @@ VYB_WEAK vyb_file_str __vyb_async_recvfrom(int64_t fd, int64_t maxlen) {
     for (;;) {
         struct sockaddr_storage from;
         socklen_t flen = (socklen_t)sizeof(from);
-        ssize_t n = recvfrom((int)fd, buf, (size_t)maxlen, 0,
+        ssize_t n = vyb_raw_recvfrom((int)fd, buf, (size_t)maxlen, 0,
                              (struct sockaddr*)&from, &flen);
         if (n >= 0) {
             __vyb_string_register(buf);
