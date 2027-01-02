@@ -602,6 +602,47 @@ VYB
     fi
 }
 
+# #528: a standalone AOT executable using the SQLite posted binding must not
+# crash in strlen(NULL) on SQL NULL; SELECT NULL yields one row with one empty
+# cell, so the program prints 1 and exits 0.
+aot_sqlite_null_no_crash() {
+    local work
+    work=$(mktemp -d)
+    cat > "$work/null.vyb" <<'VYB'
+import sqlite::{sqlite_query}
+
+main() -> {
+    rows<Vec<Vec<String>>> = sqlite_query(":memory:", "SELECT NULL") else Vec<Vec<String>>()
+    println(rows.len())
+}
+VYB
+    echo "Testing (aot/sqlite-null): #528"
+    if ! VYB_STDLIB="$PWD/stdlib" build/vyb "$work/null.vyb" --module-path "$PWD/bindings" --build "$work/null" -O2 --link sqlite3 > "$work/build.log" 2>&1; then
+        echo "✗ Build failed: aot_sqlite_null_no_crash"
+        tail -5 "$work/build.log"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+        JENTRIES+=("\"aot_sqlite_null_no_crash\": {\"pass\":false, \"note\":\"build failed\"}")
+        rm -rf "$work"
+        return 1
+    fi
+    local out rc
+    out=$(cd "$work" && ulimit -c 0 && ./null 2>&1)
+    rc=$?
+    if [ "$rc" -eq 0 ] && [ "$out" = "1" ]; then
+        echo "✓ Pass: aot_sqlite_null_no_crash (exit $rc)"
+        TESTS_PASSED=$((TESTS_PASSED + 1))
+        JENTRIES+=("\"aot_sqlite_null_no_crash\": {\"pass\":true}")
+        rm -rf "$work"
+        return 0
+    else
+        echo "✗ Fail: aot_sqlite_null_no_crash (expected exit 0 and '1', got exit $rc, output: $out)"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+        JENTRIES+=("\"aot_sqlite_null_no_crash\": {\"pass\":false, \"exit\":$rc}")
+        rm -rf "$work"
+        return 1
+    fi
+}
+
 echo "Running compilation tests..."
 echo
 
@@ -638,6 +679,7 @@ aot_process_env_time_no_interpose
 aot_assert_exit_raw
 aot_dns_tcp_fallback
 aot_core_libc_no_interpose
+aot_sqlite_null_no_crash
 
 echo
 echo "=========================================="

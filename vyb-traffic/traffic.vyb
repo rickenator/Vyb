@@ -404,7 +404,13 @@ db_rows(cfg<Config>, sql<String>)<Vec<Vec<String>>> -> {
 # payload itself, so nested vectors only ever live in one frame.
 share(all)
 db_payload(cfg<Config>, sql<String>)<String> -> {
-    return sqlite_select_text(cfg.db_path, sql) else ""
+    raw<String> = sqlite_select_text(cfg.db_path, sql) else ""
+    # sqlite_select_text prefixes the joined rows with "<rowcount>\n" so a
+    # single empty row stays distinct from zero rows; drop that header here to
+    # keep the raw payload shape this tool's parsers expect.
+    nl<Int> = raw.index_of("\n")
+    if (nl < 0) { return "" }
+    return raw.substring(nl + 1, raw.len())
 }
 
 # Number of rows encoded in a payload (0 when it is empty).
