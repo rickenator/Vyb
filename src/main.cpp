@@ -1042,6 +1042,34 @@ static void finalizeStandaloneExecutable(llvm::Module* module, bool mainReturnIs
     }
 }
 
+// Rename every remaining Vyb-defined external function (lambda closures,
+// generated async helpers, bind/aspect methods, monomorphized instances, ...)
+// to the reserved `__vyb_vfn_` prefix. Codegen already prefixes top-level free
+// functions at creation time (so generated libc declarations are never shadowed
+// during codegen); this pass catches the synthetic definitions so the final
+// object never exports a bare symbol that could interpose on libc or a shared
+// library. LLVM call sites hold Function* pointers, so this is a pure
+// symbol-table rename; debug info and runtime stack-frame strings were captured
+// from the original display names during codegen.
+static void mangleVybDefinitions(llvm::Module* module) {
+    static const char* kPrefix = "__vyb_vfn_";
+    for (auto& f : module->functions()) {
+        if (f.isDeclaration() || f.hasLocalLinkage()) continue;
+        const std::string name = f.getName().str();
+        if (name.empty() || name == "main" || name.rfind("__vyb_", 0) == 0 ||
+            name.rfind("llvm.", 0) == 0) {
+            continue;
+        }
+        std::string base = kPrefix + name;
+        std::string candidate = base;
+        int suffix = 0;
+        while (module->getNamedValue(candidate)) {
+            candidate = base + "_" + std::to_string(++suffix);
+        }
+        f.setName(candidate);
+    }
+}
+
 // Freestanding cross-target support (`--target <triple>`) ======================
 // Friendly aliases for Espressif's Xtensa parts. LLVM spells all three as the
 // one triple `xtensa-esp-unknown-elf` and selects the core with -mcpu, exactly
@@ -1265,6 +1293,7 @@ int compile_vyb_to_object(const std::string& source, const std::string& fileName
         // Ensure the standalone executable returns a well-defined (0) exit status
         // regardless of the Vyb `main` return shape.
         finalizeStandaloneExecutable(module, codegen.isMainReturnLitRaw());
+        mangleVybDefinitions(module);
 
         // Verify the module
         std::cout << "Verifying module..." << std::endl;
@@ -3093,6 +3122,7 @@ int run_vyb_code(const std::string& source, const std::string& fileName, bool ge
         // Get the LLVM module and context from the code generator
         std::unique_ptr<llvm::Module> module = codegen.releaseModule();
         std::unique_ptr<llvm::LLVMContext> context = codegen.releaseContext();
+        mangleVybDefinitions(module.get());
 
         VYB_CDBG << "Setting up execution engine..." << std::endl;
 

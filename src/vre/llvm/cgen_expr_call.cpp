@@ -5875,7 +5875,7 @@ void LLVMCodegen::visit(vyb::ast::CallExpression *node) {
     }
 
     // Lookup the function in the module - standard function call handling
-    llvm::Function *calleeFunc = module->getFunction(calleeName);
+    llvm::Function *calleeFunc = vybLookupFunction(module.get(), calleeName);
     if (!calleeFunc) {
         // Try special functions that might not be in the module yet
         if (identCallee && identCallee->name == "println") {

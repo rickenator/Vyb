@@ -910,19 +910,27 @@ void LLVMCodegen::visit(vyb::ast::FunctionDeclaration* node) {
     VYB_CDBG << "DEBUG: Creating function '" << node->id->name << "' with type: " << typeStream.str() << std::endl;
 
     // Mangle function name if inside a bind/impl block
-    std::string functionName = node->id->name;
+    std::string displayName = node->id->name;
     if (m_currentImplTypeNode) {
         // Create mangled name: TypeName[_TraitName]_methodName
         // (e.g., Person_goodbye, Thing_DisplayA_show). Including the trait
         // name disambiguates types that bind multiple aspects which declare
         // the same method name.
-        functionName = m_currentImplTypeNode->toString();
+        displayName = m_currentImplTypeNode->toString();
         if (!m_currentImplTraitName.empty()) {
-            functionName += "_" + m_currentImplTraitName;
+            displayName += "_" + m_currentImplTraitName;
         }
-        functionName += "_" + node->id->name;
+        displayName += "_" + node->id->name;
         VYB_CDBG << "DEBUG: Mangling bind method name: " << node->id->name
-                  << " -> " << functionName << std::endl;
+                  << " -> " << displayName << std::endl;
+    }
+    // Symbol name: top-level free functions carry the reserved prefix (body
+    // present => Vyb definition; extern "C" declarations keep the C name).
+    // Methods stay at their Type_Trait_method symbol; debug info and stack
+    // frames keep the human-readable displayName.
+    std::string functionName = displayName;
+    if (!m_currentImplTypeNode && node->body) {
+        functionName = vybMangledFreeSymbol(displayName);
     }
 
     // Check for existing function (could be forward declaration or redefinition)
@@ -989,7 +997,7 @@ void LLVMCodegen::visit(vyb::ast::FunctionDeclaration* node) {
     // Create debug information for the function
     llvm::DISubprogram* debugFunction = nullptr;
     if (node->body) { // Only create debug info for functions with bodies
-        debugFunction = createDebugFunctionInfo(func, functionName, node->loc, node->isAsync);
+        debugFunction = createDebugFunctionInfo(func, displayName, node->loc, node->isAsync);
     }
 
     // Handle async functions
@@ -1000,7 +1008,7 @@ void LLVMCodegen::visit(vyb::ast::FunctionDeclaration* node) {
         currentAsyncState.stateCounter = 0;
 
         // Initialize debug information for async state machine
-        initializeAsyncStateDebugInfo(functionName, node->loc);
+        initializeAsyncStateDebugInfo(displayName, node->loc);
 
         // For async functions, modify return type to Future<T> if not already
         if (node->returnTypeNode) {
@@ -1031,7 +1039,7 @@ void LLVMCodegen::visit(vyb::ast::FunctionDeclaration* node) {
         setDebugLocation(node->loc);
 
         // Phase 6.4: Push call frame for stack trace capture
-        generatePushFrameCall(functionName, node->loc);
+        generatePushFrameCall(displayName, node->loc);
 
         // Register all module types in the runtime type registry before any
         // program logic runs. (Called from main so it is reliable in the JIT,
@@ -1134,7 +1142,7 @@ void LLVMCodegen::visit(vyb::ast::FunctionDeclaration* node) {
                                 "__vyb_vec_param_copy_check",
                                 llvm::FunctionType::get(llvm::Type::getVoidTy(*context), {i64Ty, ptrTy, ptrTy, ptrTy}, false));
                             builder->CreateCall(copyCheck, {copyBytes,
-                                builder->CreateGlobalStringPtr(functionName, "vcw.fn"),
+                                builder->CreateGlobalStringPtr(displayName, "vcw.fn"),
                                 builder->CreateGlobalStringPtr(paramNames[i], "vcw.param"),
                                 builder->CreateGlobalStringPtr(node->params[i].typeNode->toString(), "vcw.type")});
                         }
@@ -1852,10 +1860,16 @@ void LLVMCodegen::createFunctionForwardDeclaration(vyb::ast::FunctionDeclaration
         return;
     }
 
+    // Vyb-defined top-level free functions get the reserved symbol prefix so
+    // they cannot collide with libc/shared-library symbols; extern "C"
+    // declarations (no body) keep their exact C name.
+    const std::string declName = node->body ? vybMangledFreeSymbol(node->id->name)
+                                            : node->id->name;
+
     // Check if function already exists
-    llvm::Function* existingFunc = module->getFunction(node->id->name);
+    llvm::Function* existingFunc = module->getFunction(declName);
     if (existingFunc) {
-        VYB_CDBG << "DEBUG: Function " << node->id->name << " already exists, skipping forward declaration" << std::endl;
+        VYB_CDBG << "DEBUG: Function " << declName << " already exists, skipping forward declaration" << std::endl;
         return;
     }
 
@@ -1941,7 +1955,7 @@ void LLVMCodegen::createFunctionForwardDeclaration(vyb::ast::FunctionDeclaration
         }
     }
     llvm::FunctionType* funcType = llvm::FunctionType::get(returnType, paramTypes, false /*isVarArg*/);
-    llvm::Function* func = llvm::Function::Create(funcType, llvm::Function::ExternalLinkage, node->id->name, module.get());
+    llvm::Function* func = llvm::Function::Create(funcType, llvm::Function::ExternalLinkage, declName, module.get());
 
     // Kernel mode (#198 P4): a Void-returning top-level function is a launchable
     // device KERNEL. NVPTX emits PTX `.entry` (not `.func`) for functions carrying
@@ -2012,7 +2026,7 @@ static const vyb::ast::TypeNode* asyncParamVecElement(const vyb::ast::TypeNode* 
 }
 
 void LLVMCodegen::codegenAsyncTask(vyb::ast::FunctionDeclaration* node) {
-    const std::string base = node->id->name;
+    const std::string base = vybMangledFreeSymbol(node->id->name);
     const std::string workerName = base + "$__async_body";
     const std::string entryName = base + "$__async_entry";
     const AsyncResultKind kind = asyncFutureResultKind(node);

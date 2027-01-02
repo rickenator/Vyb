@@ -1701,7 +1701,7 @@ void LLVMCodegen::visit(ast::Identifier* node) {
     }
 
     // Check if it's a global function
-    llvm::Function* func = module->getFunction(node->name);
+    llvm::Function* func = vybLookupFunction(module.get(), node->name);
     if (func) {
         m_currentLLVMValue = func;
         return;
