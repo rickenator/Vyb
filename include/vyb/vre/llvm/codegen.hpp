@@ -50,12 +50,15 @@ extern bool g_freestanding;
 // calls to libc and the runtime C's calls would bind to the Vyb definition (or
 // fail to link), and the executable would interpose on libc for dlopen'd
 // libraries too. Every Vyb-defined top-level free function therefore gets this
-// reserved prefix. `main`, `__vyb_*` intrinsics/runtime hooks and `llvm.*` names
-// keep their names; extern "C" declarations keep the exact C name (they have no
-// body and never go through this helper).
+// reserved prefix -- including user functions named in the `__vyb_*` runtime
+// namespace, which would otherwise shadow the runtime hook of that name.
+// `main` and `llvm.*` names keep their names; extern "C" declarations keep the
+// exact C name (they have no body and never go through this helper). On the C
+// runtime side, codegen-created hooks (`__vyb_module_init`,
+// `__vyb_register_all_types`, ...) are not AST free functions and stay raw.
 inline std::string vybMangledFreeSymbol(const std::string& name) {
-    if (name.empty() || name == "main" || name.rfind("__vyb_", 0) == 0 ||
-        name.rfind("llvm.", 0) == 0) {
+    if (name.empty() || name == "main" || name.rfind("llvm.", 0) == 0 ||
+        name.rfind("__vyb_vfn_", 0) == 0) {
         return name;
     }
     // Device/freestanding code has no host libc to collide with, and CUDA
@@ -66,10 +69,10 @@ inline std::string vybMangledFreeSymbol(const std::string& name) {
 
 // Resolve a call/reference to a Vyb free function: the mangled symbol wins when
 // present (a user definition), otherwise the bare name (extern "C" declaration,
-// intrinsic, or libc symbol).
+// runtime hook, intrinsic, or libc symbol).
 inline llvm::Function* vybLookupFunction(llvm::Module* module, const std::string& name) {
-    if (!name.empty() && name != "main" && name.rfind("__vyb_", 0) != 0 &&
-        !g_kernel_mode && !g_freestanding) {
+    if (!name.empty() && name != "main" && name.rfind("llvm.", 0) != 0 &&
+        name.rfind("__vyb_vfn_", 0) != 0 && !g_kernel_mode && !g_freestanding) {
         if (llvm::Function* f = module->getFunction("__vyb_vfn_" + name)) return f;
     }
     return module->getFunction(name);
