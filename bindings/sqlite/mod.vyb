@@ -55,18 +55,32 @@ sqlite(path<String>, sql<String>)<Bool?> -> {
 # value select the column with an explicit sentinel, e.g. COALESCE(x, '<absent>').
 #
 # Cells travel out of the `freedom` block as one joined String (cells separated
-# by TAB, rows by NEWLINE) and are split afterwards in checked code: escaping a
-# nested `Vec<Vec<String>>` whose inner Strings were built with
-# `String::from_bytes` inside a freedom loop yields dangling elements, while a
-# single owned String escapes cleanly. Values therefore must not contain TAB or
-# NEWLINE; the wrapper's own callers store hashes, numbers, dates and paths.
+# by TAB, rows by NEWLINE) prefixed with the row count and a NEWLINE, so a
+# single row whose only cell is empty is distinguishable from zero rows; the
+# cells are split afterwards in checked code: escaping a nested
+# `Vec<Vec<String>>` whose inner Strings were built with `String::from_bytes`
+# inside a freedom loop yields dangling elements, while a single owned String
+# escapes cleanly. Values therefore must not contain TAB or NEWLINE; the
+# wrapper's own callers store hashes, numbers, dates and paths.
 share(all)
 sqlite_query(path<String>, sql<String>)<Vec<Vec<String>>?> -> {
     payload<String> = sqlite_select_text(path, sql) else sqlite_unprepared
     if (payload == sqlite_unprepared) { return Vec<Vec<String>>?() }
+    nl<Int> = payload.index_of("\n")
+    if (nl <= 0) { return Vec<Vec<String>>?() }
+    count<Int> = payload.substring(0, nl).to_int()
+    body<String> = payload.substring(nl + 1, payload.len())
     rows<Vec<Vec<String>>> = Vec<Vec<String>>()
-    if (payload.len() == 0) { return Vec<Vec<String>>?(rows) }
-    lines<Vec<String>> = payload.split("\n")
+    if (count <= 0) { return Vec<Vec<String>>?(rows) }
+    if (body.len() == 0) {
+        # One row whose only column is empty (NULL or ''): split("") yields a
+        # single empty part, so materialize that row explicitly.
+        cells<Vec<String>> = Vec<String>()
+        cells.push("")
+        rows.push(cells)
+        return Vec<Vec<String>>?(rows)
+    }
+    lines<Vec<String>> = body.split("\n")
     r<Int> = 0
     while (r < lines.len()) {
         # Bind the cell Vec: a Vec expression temporary passed straight to push()
@@ -79,8 +93,9 @@ sqlite_query(path<String>, sql<String>)<Vec<Vec<String>>?> -> {
 }
 
 # The freedom half of `sqlite_query`: prepare, step, copy each column's text and
-# join the whole result into one String. Absent when the database or statement
-# cannot be prepared. SQLITE_ROW is 100.
+# join the whole result into one String. Returns "<rowcount>\n" followed by the
+# joined rows (cells TAB-separated, rows NEWLINE-separated). Absent when the
+# database or statement cannot be prepared. SQLITE_ROW is 100.
 share(all)
 sqlite_select_text(path<String>, sql<String>)<String?> -> {
     freedom {
@@ -92,21 +107,30 @@ sqlite_select_text(path<String>, sql<String>)<String?> -> {
             return String?()
         }
         payload<String> = ""
+        count<Int> = 0
         cols<Int> = sqlite3_column_count(st) as Int
         first<Bool> = true
         while (sqlite3_step(st) == (100 as CInt)) {
             if (!first) { payload = payload + "\n" }
             first = false
+            count = count + 1
             i<Int> = 0
             while (i < cols) {
                 if (i > 0) { payload = payload + "\t" }
                 p<loc<CChar>> = sqlite3_column_text(st, (i as CInt))
-                payload = payload + String::from_bytes(p, strlen(p) as Int)
+                # SQLite returns a null pointer for SQL NULL (and on OOM); the
+                # binding contract maps a NULL column to the empty string, so
+                # test before strlen/from_bytes. The empty cell still keeps its
+                # column position because the TAB separator for i > 0 was
+                # emitted above.
+                if (p != from<loc<CChar>>(0)) {
+                    payload = payload + String::from_bytes(p, strlen(p) as Int)
+                }
                 i = i + 1
             }
         }
         sqlite3_finalize(st)
         sqlite3_close(db)
-        return String?(payload)
+        return String?(count.to_string() + "\n" + payload)
     }
 }
