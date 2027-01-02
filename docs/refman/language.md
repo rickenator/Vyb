@@ -25,6 +25,12 @@ A file is a sequence of top-level declarations. Every executable has `main`:
 main()<Int> -> { return 0 }          # a side-effecting program can omit <Int> -> Void
 ```
 
+**Identifiers.** An identifier starts with an ASCII letter and continues with
+letters, digits, or underscores. A leading underscore does not parse yet (`_`
+lexes as a standalone `UNDERSCORE` token), and `__vyb_*` is reserved for the
+runtime/codegen hooks — see [§3.1.1](PROGRAMMERS_GUIDE.md#311-identifiers-and-reserved-names)
+and issue #526.
+
 Calls and type references resolve independent of declaration order (functions,
 structs, enums, aliases and `share(all)` module helpers may be used before they
 are written). See [guide §3.4](#).

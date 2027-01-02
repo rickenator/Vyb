@@ -257,6 +257,22 @@ use `#` line comments (and `//` in some tooling/tests):
 
 The standard library follows this convention so the refman can reuse prose.
 
+### 3.1.1 Identifiers and reserved names
+
+Identifiers start with an ASCII letter and continue with letters, digits, or
+underscores (`foo`, `T`, `err_code`). A leading underscore is not accepted by
+the lexer today: `_` is tokenized as a standalone `UNDERSCORE` token that no
+grammar production consumes, so `_foo` and `__vyb_println` do not parse (#526).
+To call a runtime hook from Vyb source, use its `vyb_*` language alias where one
+exists (e.g. `vyb_alloc_snapshot`, `vyb_dontneed`, `vyb_scratch_get_to`).
+
+The `__vyb_*` namespace is reserved for C runtime and codegen hooks
+(`__vyb_println`, `__vyb_string_retain`, `__vyb_module_init`, ...). Vyb-defined
+host free functions are emitted with a `__vyb_vfn_` symbol prefix so a Vyb
+function named `malloc`, `strlen`, or `__vyb_*` can never shadow the same-named
+libc or runtime symbol; kernel (`--kernel`) and freestanding (`--target`) builds
+keep source-level symbol names.
+
 ### 3.2 Primitives and literals
 
 Vyb's primitive catalog covers sized and unsigned integers, two float widths,
