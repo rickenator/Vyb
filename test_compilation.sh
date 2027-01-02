@@ -516,6 +516,92 @@ VYB
     fi
 }
 
+
+# Core libc symbol names used by generated code (malloc/free/memcpy/memset/
+# strlen/realloc/calloc/memcmp/strcmp) must not be shadowed by a Vyb definition
+# of the same name: Vyb free functions get the reserved __vyb_vfn_ prefix, the
+# executable exports the prefixed symbol, generated code's libc calls resolve to
+# libc, and a Vyb call to its own malloc still finds the Vyb function.
+aot_core_libc_no_interpose() {
+    local work rc out
+    work=$(mktemp -d)
+    cat > "$work/core.vyb" <<'VYB'
+share(all)
+malloc(n<Int>)<Int> -> { return -501 }
+share(all)
+free(p<Int>)<Int> -> { return -502 }
+share(all)
+memcpy(a<Int>, b<Int>, c<Int>)<Int> -> { return -503 }
+share(all)
+memset(a<Int>, b<Int>, c<Int>)<Int> -> { return -504 }
+share(all)
+strlen(a<Int>)<Int> -> { return -505 }
+share(all)
+realloc(a<Int>, b<Int>)<Int> -> { return -506 }
+share(all)
+calloc(a<Int>, b<Int>)<Int> -> { return -507 }
+share(all)
+memcmp(a<Int>, b<Int>, c<Int>)<Int> -> { return -508 }
+share(all)
+strcmp(a<Int>, b<Int>)<Int> -> { return -509 }
+
+main()<Int> -> {
+    s<String> = "hello"
+    t<String> = s + " world"
+    if (t.len() != 11) { return 1 }
+    v<Vec<Int>> = Vec()
+    v.push(1)
+    v.push(2)
+    v.push(3)
+    if (v.len() != 3) { return 2 }
+    if (v.get(2) != 3) { return 3 }
+    if (!(s == "hello")) { return 4 }
+    if (s == "other") { return 5 }
+    if (malloc(8) != -501) { return 6 }
+    println("core-symbol-ok")
+    return 0
+}
+VYB
+    echo "Testing (aot/core-libc-symbol-interpose): #519 follow-up"
+    if ! VYB_STDLIB="$PWD/stdlib" build/vyb "$work/core.vyb" --build "$work/probe" -O2 > "$work/build.log" 2>&1; then
+        echo "✗ Build failed: aot_core_libc_no_interpose"
+        tail -5 "$work/build.log"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+        JENTRIES+=("\"aot_core_libc_no_interpose\": {\"pass\":false, \"note\":\"build failed\"}")
+        rm -rf "$work"
+        return 1
+    fi
+    if nm "$work/probe" | grep -Eq ' T (malloc|free|memcpy|memset|strlen|realloc|calloc|memcmp|strcmp)$'; then
+        echo "✗ Fail: aot_core_libc_no_interpose (executable still exports a bare libc-named Vyb symbol)"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+        JENTRIES+=("\"aot_core_libc_no_interpose\": {\"pass\":false, \"note\":\"bare libc-named symbol exported\"}")
+        rm -rf "$work"
+        return 1
+    fi
+    if ! nm "$work/probe" | grep -q ' T __vyb_vfn_malloc$'; then
+        echo "✗ Fail: aot_core_libc_no_interpose (missing __vyb_vfn_malloc symbol)"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+        JENTRIES+=("\"aot_core_libc_no_interpose\": {\"pass\":false, \"note\":\"missing prefixed symbol\"}")
+        rm -rf "$work"
+        return 1
+    fi
+    out=$(cd "$work" && ulimit -c 0 && ./probe 2>&1)
+    rc=$?
+    if [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -qx "core-symbol-ok"; then
+        echo "✓ Pass: aot_core_libc_no_interpose (exit $rc)"
+        TESTS_PASSED=$((TESTS_PASSED + 1))
+        JENTRIES+=("\"aot_core_libc_no_interpose\": {\"pass\":true}")
+        rm -rf "$work"
+        return 0
+    else
+        echo "✗ Fail: aot_core_libc_no_interpose (got exit $rc, output: $out)"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+        JENTRIES+=("\"aot_core_libc_no_interpose\": {\"pass\":false, \"exit\":$rc}")
+        rm -rf "$work"
+        return 1
+    fi
+}
+
 echo "Running compilation tests..."
 echo
 
@@ -551,6 +637,7 @@ aot_resolver_no_interpose
 aot_process_env_time_no_interpose
 aot_assert_exit_raw
 aot_dns_tcp_fallback
+aot_core_libc_no_interpose
 
 echo
 echo "=========================================="

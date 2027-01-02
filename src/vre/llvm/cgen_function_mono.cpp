@@ -25,7 +25,7 @@ namespace vyb {
 std::string LLVMCodegen::mangleGenericFunctionName(const std::string& baseName,
                                                     const std::vector<std::string>& typeArgs) {
     std::stringstream ss;
-    ss << baseName;
+    ss << vybMangledFreeSymbol(baseName);
 
     for (const auto& typeArg : typeArgs) {
         ss << "_";

@@ -41,6 +41,40 @@ namespace vyb {
 
 namespace vyb {
 
+extern bool g_kernel_mode;
+extern bool g_freestanding;
+
+// Free-function symbol mangling (#519 follow-up): Vyb free functions are exported
+// under bare identifiers, so a Vyb `malloc` / `free` / `memcpy` / `strlen` / ...
+// would collide with the same-named libc (or shared-library) symbol: generated
+// calls to libc and the runtime C's calls would bind to the Vyb definition (or
+// fail to link), and the executable would interpose on libc for dlopen'd
+// libraries too. Every Vyb-defined top-level free function therefore gets this
+// reserved prefix. `main`, `__vyb_*` intrinsics/runtime hooks and `llvm.*` names
+// keep their names; extern "C" declarations keep the exact C name (they have no
+// body and never go through this helper).
+inline std::string vybMangledFreeSymbol(const std::string& name) {
+    if (name.empty() || name == "main" || name.rfind("__vyb_", 0) == 0 ||
+        name.rfind("llvm.", 0) == 0) {
+        return name;
+    }
+    // Device/freestanding code has no host libc to collide with, and CUDA
+    // kernel entry points are looked up by their source name from the PTX.
+    if (g_kernel_mode || g_freestanding) return name;
+    return "__vyb_vfn_" + name;
+}
+
+// Resolve a call/reference to a Vyb free function: the mangled symbol wins when
+// present (a user definition), otherwise the bare name (extern "C" declaration,
+// intrinsic, or libc symbol).
+inline llvm::Function* vybLookupFunction(llvm::Module* module, const std::string& name) {
+    if (!name.empty() && name != "main" && name.rfind("__vyb_", 0) != 0 &&
+        !g_kernel_mode && !g_freestanding) {
+        if (llvm::Function* f = module->getFunction("__vyb_vfn_" + name)) return f;
+    }
+    return module->getFunction(name);
+}
+
 // Global flag: when false (the default), all "DEBUG: ..." codegen prints are suppressed.
 // Enable with --debug-codegen CLI flag.
 extern bool g_debug_codegen;
