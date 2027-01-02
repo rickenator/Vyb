@@ -18,6 +18,7 @@
 #ifdef __linux__
 #include <execinfo.h>
 #include <unistd.h>
+#include <sys/syscall.h>
 #elif defined(_WIN32)
 #include <windows.h>
 #include <dbghelp.h>
@@ -83,9 +84,25 @@ static thread_local bool g_call_stack_overflow_warned = false;
 
 // ===== Helper Functions =====
 
+// Terminate without referencing the collidable libc `exit` symbol on Linux: a
+// bare Vyb free function named `exit` would otherwise interpose here.
+[[noreturn]] static void vyb_runtime_exit(int code) {
+#ifdef __linux__
+    syscall(SYS_exit_group, code);
+    for (;;) { }
+#else
+    std::exit(code);
+#endif
+}
+
+
 static uint64_t get_timestamp_ns() {
     struct timespec ts;
+#ifdef __linux__
+    syscall(SYS_clock_gettime, CLOCK_REALTIME, &ts);
+#else
     clock_gettime(CLOCK_REALTIME, &ts);
+#endif
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
@@ -454,7 +471,7 @@ void __vyb_runtime_panic(const char* message) {
 
     // A panic in a compiled program should terminate with a non-zero status;
     // not necessarily dump core. (Tests assert exit code 1, not SIGABRT.)
-    exit(1);
+    vyb_runtime_exit(1);
 }
 
 // ===== Hard Assertion Failure =====
@@ -480,7 +497,7 @@ void __vyb_assert_fail(const char* message, const char* location) {
     }
     fprintf(stderr, "\nABORTING (assert)\n");
     fflush(stderr);
-    exit(VYB_ASSERT_EXIT_STATUS);
+    vyb_runtime_exit(VYB_ASSERT_EXIT_STATUS);
 }
 
 // ===== Untrapped Error Handler =====
@@ -587,7 +604,7 @@ void __vyb_runtime_untrapped_error(VybError* error) {
     fprintf(stderr, "\nExit Code: %d\n", exitCode);
     fflush(stderr);
 
-    exit(exitCode);
+    vyb_runtime_exit(exitCode);
 }
 
 } // extern "C"

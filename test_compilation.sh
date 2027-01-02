@@ -355,6 +355,167 @@ VYB
     return $r
 }
 
+
+# #519 follow-up, process/env/time surface: bare Vyb free functions named
+# clock_gettime/nanosleep/getpid/system/popen/pclose/getenv/setenv/unsetenv
+# must not interpose on the runtime. Exercises time_mono_millis/sleep_ms,
+# env set/get/unset, child env inheritance (envp built by the runtime), and
+# exec_output/exec_run through the raw fork+exec path.
+aot_process_env_time_no_interpose() {
+    local work
+    work=$(mktemp -d)
+    cat > "$work/proc.vyb" <<'VYB'
+import time::{time_mono_millis, sleep_ms}
+import env::{env_get, env_set, env_unset}
+import process::{exec_run, exec_output, exec_status}
+
+share(all)
+clock_gettime(a<Int>, b<Int>)<Int> -> { return -401 }
+share(all)
+nanosleep(a<Int>, b<Int>)<Int> -> { return -402 }
+share(all)
+system(a<Int>)<Int> -> { return -403 }
+share(all)
+popen(a<Int>, b<Int>)<Int> -> { return -404 }
+share(all)
+pclose(a<Int>)<Int> -> { return -405 }
+share(all)
+getenv(a<Int>)<Int> -> { return -406 }
+share(all)
+setenv(a<Int>, b<Int>, c<Int>)<Int> -> { return -407 }
+share(all)
+unsetenv(a<Int>)<Int> -> { return -408 }
+share(all)
+getpid()<Int> -> { return -409 }
+
+main()<Int> -> {
+    m<Int> = time_mono_millis()
+    if (m <= 0) { return 1 }
+    if (sleep_ms(1) != 0) { return 2 }
+    if (!(env_set("VYB_AOT_X", "ok") else false)) { return 3 }
+    got<String> = env_get("VYB_AOT_X") else ""
+    if (got != "ok") { return 4 }
+    if (!(env_set("VYB_AOT_CHILD", "inherited") else false)) { return 5 }
+    child<String> = ""
+    freedom {
+        child = exec_output("printf %s \"$VYB_AOT_CHILD\"") else "ERR"
+    }
+    if (child != "inherited") { return 6 }
+    if (!(env_unset("VYB_AOT_X") else false)) { return 7 }
+    after<String> = env_get("VYB_AOT_X") else "ABSENT"
+    if (after != "ABSENT") { return 8 }
+    rc<Int> = -1
+    out<String> = ""
+    freedom {
+        rc = exec_run("exit 7") else -1
+        out = exec_output("printf hello") else "ERR"
+    }
+    if (rc != 7) { return 9 }
+    if (out != "hello") { return 10 }
+    if (exec_status() != 0) { return 11 }
+    println("interpose-process-env-time-ok")
+    return 0
+}
+VYB
+    echo "Testing (aot/process-env-time-interpose): #519 follow-up"
+    aot_build_run_ok "aot_process_env_time_no_interpose" "$work/proc.vyb" "$work" "interpose-process-env-time-ok"
+    local r=$?
+    rm -rf "$work"
+    return $r
+}
+
+# The hard-assert failure path calls the runtime's exit helper. It must still
+# terminate the process with the reserved assert exit status (219), now via an
+# exit_group syscall instead of the collidable libc exit symbol.
+aot_assert_exit_raw() {
+    local work rc
+    work=$(mktemp -d)
+    cat > "$work/assert.vyb" <<'VYB'
+main()<Int> -> {
+    assert(1 + 1 == 3, "forced failure to exercise the runtime exit path")
+    println("should-not-reach")
+    return 0
+}
+VYB
+    echo "Testing (aot/assert-exit-raw): #519 follow-up"
+    if ! VYB_STDLIB="$PWD/stdlib" build/vyb "$work/assert.vyb" --build "$work/assertfail" -O2 > /dev/null 2>&1; then
+        echo "✗ Build failed: aot_assert_exit_raw"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+        JENTRIES+=("\"aot_assert_exit_raw\": {\"pass\":false, \"note\":\"build failed\"}")
+        rm -rf "$work"
+        return 1
+    fi
+    (cd "$work" && ulimit -c 0 && ./assertfail > "$work/a.out" 2> "$work/a.err")
+    rc=$?
+    if [ "$rc" -eq 219 ] && grep -q "ASSERTION FAILED" "$work/a.err"; then
+        echo "✓ Pass: aot_assert_exit_raw (exit $rc)"
+        TESTS_PASSED=$((TESTS_PASSED + 1))
+        JENTRIES+=("\"aot_assert_exit_raw\": {\"pass\":true}")
+        rm -rf "$work"
+        return 0
+    else
+        echo "✗ Fail: aot_assert_exit_raw (expected exit 219 + ASSERTION FAILED, got exit $rc)"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+        JENTRIES+=("\"aot_assert_exit_raw\": {\"pass\":false, \"exit\":$rc}")
+        rm -rf "$work"
+        return 1
+    fi
+}
+
+# DNS-over-TCP fallback: the fake server sets TC on UDP and answers over TCP;
+# VYB_RESOLV_CONF + nameserver "ip@port" point the runtime resolver at it.
+aot_dns_tcp_fallback() {
+    local work port srv out rc
+    work=$(mktemp -d)
+    cat > "$work/dns_tcp.vyb" <<'VYB'
+import network
+
+main()<Int> -> {
+    ip<String> = socket_resolve("tcp.test.invalid") else ""
+    if (ip != "203.0.113.77") { println("got=" + ip); return 1 }
+    println("dns-tcp-ok")
+    return 0
+}
+VYB
+    echo "Testing (aot/dns-tcp-fallback): #519 follow-up"
+    if ! command -v python3 > /dev/null 2>&1; then
+        echo "✓ Pass: aot_dns_tcp_fallback (skipped: python3 not found)"
+        TESTS_PASSED=$((TESTS_PASSED + 1))
+        JENTRIES+=("\"aot_dns_tcp_fallback\": {\"pass\":true, \"note\":\"skipped: python3 not found\"}")
+        rm -rf "$work"
+        return 0
+    fi
+    if ! VYB_STDLIB="$PWD/stdlib" build/vyb "$work/dns_tcp.vyb" --build "$work/probe" -O2 > "$work/build.log" 2>&1; then
+        echo "✗ Build failed: aot_dns_tcp_fallback"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+        JENTRIES+=("\"aot_dns_tcp_fallback\": {\"pass\":false, \"note\":\"build failed\"}")
+        rm -rf "$work"
+        return 1
+    fi
+    port=$(( 20000 + ($$ % 20000) ))
+    printf 'nameserver 127.0.0.1@%s\n' "$port" > "$work/resolv.conf"
+    python3 "$PWD/test/compilation/fake_dns_tcp_server.py" "$port" > "$work/dns.log" 2>&1 &
+    srv=$!
+    sleep 0.5
+    out=$(cd "$work" && ulimit -c 0 && VYB_RESOLV_CONF="$work/resolv.conf" timeout 30 ./probe 2>&1)
+    rc=$?
+    kill "$srv" 2> /dev/null
+    wait "$srv" 2> /dev/null
+    if [ "$rc" -eq 0 ] && printf '%s\n' "$out" | grep -qx "dns-tcp-ok"; then
+        echo "✓ Pass: aot_dns_tcp_fallback (exit $rc)"
+        TESTS_PASSED=$((TESTS_PASSED + 1))
+        JENTRIES+=("\"aot_dns_tcp_fallback\": {\"pass\":true}")
+        rm -rf "$work"
+        return 0
+    else
+        echo "✗ Fail: aot_dns_tcp_fallback (got exit $rc, output: $out)"
+        TESTS_FAILED=$((TESTS_FAILED + 1))
+        JENTRIES+=("\"aot_dns_tcp_fallback\": {\"pass\":false, \"exit\":$rc}")
+        rm -rf "$work"
+        return 1
+    fi
+}
+
 echo "Running compilation tests..."
 echo
 
@@ -387,6 +548,9 @@ aot_mkdir_no_interpose
 aot_pread_pwrite_no_interpose
 aot_socket_no_interpose
 aot_resolver_no_interpose
+aot_process_env_time_no_interpose
+aot_assert_exit_raw
+aot_dns_tcp_fallback
 
 echo
 echo "=========================================="

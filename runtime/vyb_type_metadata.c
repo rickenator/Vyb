@@ -5,6 +5,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 // Heap-string registry hooks (defined in vyb_runtime.c). Registering a JSON
 // String field lets the generated code's release path reclaim the buffer.
@@ -73,7 +77,16 @@ static void jb_reserve(JsonBuf* b, size_t extra) {
         size_t nc = b->cap ? b->cap * 2 : 256;
         while (nc < b->len + extra + 1) nc *= 2;
         char* nd = (char*)realloc(b->data, nc);
-        if (!nd) { fprintf(stderr, "json: out of memory\n"); exit(1); }
+        if (!nd) {
+#if defined(__linux__)
+            // Raw exit_group so a bare Vyb `exit` cannot interpose here.
+            syscall(SYS_exit_group, 1);
+            for (;;) { }
+#else
+            fprintf(stderr, "json: out of memory\n");
+            exit(1);
+#endif
+        }
         b->data = nd; b->cap = nc;
     }
 }
